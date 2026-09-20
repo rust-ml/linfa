@@ -14,11 +14,30 @@
 //!
 //! # Current state
 //!
-//! `linfa-trees` currently provides an [implementation](DecisionTree) of single-tree fitting for classification.
+//! `linfa-trees` currently provides single-tree fitting for both tasks:
+//!
+//! * [`DecisionTree`] for classification, splitting on Gini impurity or entropy;
+//! * [`DecisionTreeRegressor`] for regression, splitting on mean squared error or mean
+//!   absolute error.
+//!
+//! Regression trees predict `Array1<F>`, so linfa's regression metrics apply to their output
+//! directly:
+//!
+//! ```rust
+//! use linfa::prelude::*;
+//! use linfa_trees::DecisionTreeRegressor;
+//!
+//! let (train, valid) = linfa_datasets::diabetes().split_with_ratio(0.9);
+//!
+//! let model = DecisionTreeRegressor::params().max_depth(Some(3)).fit(&train).unwrap();
+//! println!("R2: {}", model.predict(&valid).r2(&valid).unwrap());
+//! ```
 //!
 
 mod common;
 mod decision_trees;
+mod regression_trees;
 
 pub use decision_trees::*;
 pub use linfa::error::Result;
+pub use regression_trees::*;

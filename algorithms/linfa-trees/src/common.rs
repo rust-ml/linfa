@@ -59,6 +59,15 @@ impl RowMask {
         self.mask[idx] = true;
         self.nsamples += 1;
     }
+
+    /// Whether the observation at `idx` is visible in this subtree
+    ///
+    /// ### Panics
+    ///
+    /// If `idx` is out of bounds
+    pub(crate) fn is_set(&self, idx: usize) -> bool {
+        self.mask[idx]
+    }
 }
 
 /// Sorted values of observations with indices (always for a particular feature)
