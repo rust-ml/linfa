@@ -17,6 +17,7 @@
 //! `linfa-trees` currently provides an [implementation](DecisionTree) of single-tree fitting for classification.
 //!
 
+mod common;
 mod decision_trees;
 
 pub use decision_trees::*;
