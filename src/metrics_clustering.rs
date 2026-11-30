@@ -98,11 +98,14 @@ impl<F: Float, L: Label, D: Data<Elem = F>, T: AsSingleTargets<Elem = L> + Label
                 // minimum average distance from `sample` to another cluster
                 // set to none so that it can be initialized as the first value
                 let mut b_x: Option<F> = None;
+                // number of samples in the cluster of `sample`
+                let mut own_count = 0;
 
                 for (label, counter) in &mut labels {
                     if sample.1.into_scalar() == label {
                         // The cluster of `sample` averages by excluding `sample` from the counting
                         a_x = counter.same_label_mean_distance();
+                        own_count = counter.count;
                     } else {
                         // Keep the minimum average distance
                         b_x = match b_x {
@@ -122,11 +125,17 @@ impl<F: Float, L: Label, D: Data<Elem = F>, T: AsSingleTargets<Elem = L> + Label
                 // two clusters so `b_x` can't be `None`
                 let b_x = b_x.unwrap();
 
-                // s(x) = (b(x) - a(x)) / max{a(x), b(x)}
-                if a_x >= b_x {
-                    (b_x - a_x) / a_x
+                // A sample alone in its cluster has s(x) = 0 (Rousseeuw)
+                if own_count == 1 {
+                    return F::zero();
+                }
+
+                // s(x) = (b(x) - a(x)) / max{a(x), b(x)}, and 0 when both are 0
+                let max = if a_x >= b_x { a_x } else { b_x };
+                if max == F::zero() {
+                    F::zero()
                 } else {
-                    (b_x - a_x) / b_x
+                    (b_x - a_x) / max
                 }
             })
             .sum::<F>();
@@ -187,6 +196,27 @@ mod tests {
         let dataset: Dataset<_, _, Ix1> = (records, targets).into();
         let score = dataset.silhouette_score().unwrap();
         assert!(score < -0.5f64)
+    }
+
+    #[test]
+    fn test_silhouette_score_single_sample_cluster() {
+        // A sample alone in its cluster has a silhouette of 0 (Rousseeuw, same as scikit-learn).
+        // [0] and [1] score 0.9 and 8/9, [10] is alone and scores 0.
+        let records = Array::from_shape_vec((3, 1), vec![0f64, 1., 10.]).unwrap();
+        let targets = Array1::from_vec(vec![0, 0, 1]);
+        let dataset: Dataset<_, _, Ix1> = (records, targets).into();
+        let score = dataset.silhouette_score().unwrap();
+        assert_abs_diff_eq!(score, (0.9 + 8. / 9.) / 3., epsilon = 1e-9);
+    }
+
+    #[test]
+    fn test_silhouette_score_identical_samples() {
+        // a(x) = b(x) = 0 for every sample, scikit-learn gives 0 instead of 0 / 0
+        let records = Array::from_elem((4, 2), 1f64);
+        let targets = Array1::from_vec(vec![0, 0, 1, 1]);
+        let dataset: Dataset<_, _, Ix1> = (records, targets).into();
+        let score = dataset.silhouette_score().unwrap();
+        assert_abs_diff_eq!(score, 0f64);
     }
 
     #[test]
