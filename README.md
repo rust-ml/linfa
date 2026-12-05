@@ -46,7 +46,7 @@ Where does `linfa` stand right now? [Are we learning yet?](http://www.arewelearn
 | [preprocessing](algorithms/linfa-preprocessing/) | Normalization & Vectorization            | Tested / Benchmarked  | Pre-processing        | Contains data normalization/whitening and count vectorization/tf-idf                      |
 | [reduction](algorithms/linfa-reduction/)         | Dimensionality reduction                 | Tested                | Pre-processing        | Diffusion mapping, Principal Component Analysis (PCA), Random projections                 |
 | [svm](algorithms/linfa-svm/)                     | Support Vector Machines                  | Tested                | Supervised learning   | Classification or regression analysis of labeled datasets                                 |
-| [trees](algorithms/linfa-trees/)                 | Decision trees                           | Tested / Benchmarked  | Supervised learning   | Linear decision trees                                                                     |
+| [trees](algorithms/linfa-trees/)                 | Decision trees                           | Tested / Benchmarked  | Supervised learning   | Decision trees for classification and regression                                          |
 | [tsne](algorithms/linfa-tsne/)                   | Dimensionality reduction                 | Tested                | Unsupervised learning | Contains exact solution and Barnes-Hut approximation t-SNE                                |
 
 We believe that only a significant community effort can nurture, build, and sustain a machine learning ecosystem in Rust - there is no other way forward.
