@@ -1,6 +1,20 @@
 use crate::Float;
-use linfa_kernel::Kernel;
+use linfa_kernel::{Kernel, KernelInner};
 use ndarray::Array1;
+use std::borrow::Cow;
+
+/// The kernel values between point `idx` and every point, indexed by point.
+///
+/// Kernel matrices are symmetric, so for a dense kernel this borrows the contiguous row `idx`
+/// instead of copying the strided column.
+fn kernel_column<F: Float>(kernel: &Kernel<F>, idx: usize) -> Cow<'_, [F]> {
+    if let KernelInner::Dense(matrix) = &kernel.inner {
+        if let Some(row) = matrix.row(idx).to_slice() {
+            return Cow::Borrowed(row);
+        }
+    }
+    Cow::Owned(kernel.column(idx))
+}
 
 pub trait Permutable<F: Float> {
     fn swap_indices(&mut self, i: usize, j: usize);
@@ -46,7 +60,7 @@ impl<F: Float> Permutable<F> for PermutableKernel<F> {
     fn distances(&self, idx: usize, length: usize) -> Vec<F> {
         let idx = self.kernel_indices[idx];
 
-        let kernel = self.kernel.column(idx);
+        let kernel = kernel_column(&self.kernel, idx);
         let target_i = self.targets[idx];
 
         // reorder entries
@@ -112,7 +126,7 @@ impl<F: Float> Permutable<F> for PermutableKernelOneClass<F> {
     fn distances(&self, idx: usize, length: usize) -> Vec<F> {
         let idx = self.kernel_indices[idx];
 
-        let kernel = self.kernel.column(idx);
+        let kernel = kernel_column(&self.kernel, idx);
 
         // reorder entries
         (0..length)
@@ -180,7 +194,7 @@ impl<F: Float> Permutable<F> for PermutableKernelRegression<F> {
 
     /// Return distances from node `idx` to all other nodes
     fn distances(&self, idx: usize, length: usize) -> Vec<F> {
-        let kernel = self.kernel.column(self.kernel_indices[idx]);
+        let kernel = kernel_column(&self.kernel, self.kernel_indices[idx]);
 
         // reorder entries
         let sign_i = self.signs[idx];
