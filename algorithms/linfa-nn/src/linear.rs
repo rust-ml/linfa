@@ -1,13 +1,12 @@
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::collections::BinaryHeap;
 
 use linfa::Float;
 use ndarray::{ArrayBase, ArrayView2, Data, Ix2};
-use noisy_float::NoisyFloat;
 #[cfg(feature = "serde")]
 use serde_crate::{Deserialize, Serialize};
 
 use crate::{
-    distance::Distance, heap_elem::MinHeapElem, BuildError, NearestNeighbour, NearestNeighbourBox,
+    distance::Distance, heap_elem::MaxHeapElem, BuildError, NearestNeighbour, NearestNeighbourBox,
     NearestNeighbourIndex, NnError, Point,
 };
 
@@ -38,17 +37,24 @@ impl<F: Float, D: Distance<F>> NearestNeighbourIndex<F> for LinearSearchIndex<'_
         if self.0.ncols() != point.len() {
             Err(NnError::WrongDimension)
         } else {
-            let mut heap = BinaryHeap::with_capacity(self.0.nrows());
+            // Max-heap of the k nearest points seen so far, its root being the farthest of them
+            let mut heap = BinaryHeap::with_capacity(k.min(self.0.nrows()));
             for (i, pt) in self.0.rows().into_iter().enumerate() {
                 let dist = self.1.rdistance(point.reborrow(), pt.reborrow());
-                heap.push(MinHeapElem {
-                    elem: (pt.reborrow(), i),
-                    dist: Reverse(NoisyFloat::new(dist)),
-                });
+                let elem = MaxHeapElem::new(dist, (pt, i));
+                if heap.len() < k {
+                    heap.push(elem);
+                } else if let Some(mut farthest) = heap.peek_mut() {
+                    if elem < *farthest {
+                        *farthest = elem;
+                    }
+                }
             }
 
-            Ok((0..k.min(heap.len()))
-                .map(|_| heap.pop().unwrap().elem)
+            Ok(heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|elem| elem.elem)
                 .collect())
         }
     }
