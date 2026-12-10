@@ -52,7 +52,8 @@ impl<F: Float, R: Rng> EMeansParams<F, R> {
     }
 
     /// Number of passes over the data. Fractional values are allowed: with `2.5`, the second
-    /// pass only visits half of the observations, and the last pass is always complete.
+    /// pass only visits half of the observations, followed by a full pass. Values below
+    /// one request a single partial pass, rounded to the nearest row (at least one).
     pub fn n_epochs(mut self, n_epochs: F) -> Self {
         self.0.n_epochs = n_epochs;
         self

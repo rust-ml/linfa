@@ -21,6 +21,9 @@ pub enum EMeansError {
     /// When any of the hyperparameters are set the wrong value
     #[error("Invalid hyperparameter: {0}")]
     InvalidParams(#[from] EMeansParamsError),
+    /// The number of training steps exceeds the platform limit.
+    #[error("training schedule is too large")]
+    ScheduleTooLarge,
     /// When there are fewer observations than clusters
     #[error("{n_samples} observations cannot be split into {n_clusters} clusters")]
     NotEnoughSamples { n_samples: usize, n_clusters: usize },

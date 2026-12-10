@@ -1,8 +1,7 @@
 use std::f64::consts::PI;
-use std::ops::AddAssign;
 
 use linfa::{prelude::*, DatasetBase, Float};
-use linfa_nn::distance::{Distance, L2Dist};
+use linfa_nn::distance::L2Dist;
 use ndarray::parallel::prelude::*;
 use ndarray::{
     s, Array1, Array2, ArrayBase, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, Axis, Data,
@@ -111,7 +110,8 @@ const STEP_LAW: [f64; 5] = [1.1171, -0.5596, 0.9644, -0.4310, -0.1379];
 pub(crate) struct Recipe {
     pub(crate) batch_size: usize,
     pub(crate) alpha0: f64,
-    pub(crate) epoch_rows: Vec<usize>,
+    full_epochs: usize,
+    partial_rows: usize,
     pub(crate) total_steps: usize,
 }
 
@@ -123,7 +123,10 @@ impl Recipe {
         n_epochs: f64,
         batch_size: Option<usize>,
         alpha0: Option<f64>,
-    ) -> Self {
+    ) -> Result<Self, EMeansError> {
+        if n_epochs >= usize::MAX as f64 {
+            return Err(EMeansError::ScheduleTooLarge);
+        }
         let (n, k) = (n_samples as f64, n_clusters as f64);
         let batch_size = match batch_size {
             Some(batch_size) => batch_size.min(n_samples),
@@ -149,14 +152,32 @@ impl Recipe {
             let alpha0 = c * k.powf(a) * (batch_size as f64).powf(b) * n.powf(m) * n_epochs.powf(t);
             alpha0.clamp(1e-4, 1.)
         });
-        let epoch_rows = epoch_rows(n_samples, n_epochs);
-        let total_steps = epoch_rows.iter().map(|r| r.div_ceil(batch_size)).sum();
-        Self {
+        let full_epochs = n_epochs.floor() as usize;
+        let partial_rows =
+            ((n_epochs.fract() * n).round_ties_even() as usize).max(usize::from(full_epochs == 0));
+        let total_steps = full_epochs
+            .checked_mul(n_samples.div_ceil(batch_size))
+            .and_then(|steps| steps.checked_add(partial_rows.div_ceil(batch_size)))
+            .ok_or(EMeansError::ScheduleTooLarge)?;
+        Ok(Self {
             batch_size,
             alpha0,
-            epoch_rows,
+            full_epochs,
+            partial_rows,
             total_steps,
-        }
+        })
+    }
+
+    fn epoch_rows(&self, n: usize) -> impl ExactSizeIterator<Item = usize> {
+        let partial = self.partial_rows;
+        let full = self.full_epochs;
+        (0..full + usize::from(partial > 0)).map(move |i| {
+            if partial > 0 && i == full.saturating_sub(1) {
+                partial
+            } else {
+                n
+            }
+        })
     }
 
     /// EMA step of the batch `step`, annealed with a cosine from `alpha0` to a tenth of it.
@@ -179,22 +200,6 @@ fn round_power_of_two(value: f64) -> usize {
     } else {
         high
     }) as usize
-}
-
-/// Number of observations visited by each pass: whole passes, then the fractional part of
-/// `n_epochs` (rounded half to even), then a last whole pass.
-fn epoch_rows(n_samples: usize, n_epochs: f64) -> Vec<usize> {
-    let whole = n_epochs.floor() as usize;
-    let remainder = ((n_epochs - whole as f64) * n_samples as f64).round_ties_even() as usize;
-    if whole == 0 {
-        return vec![remainder];
-    }
-    let mut rows = vec![n_samples; whole - 1];
-    if remainder > 0 {
-        rows.push(remainder);
-    }
-    rows.push(n_samples);
-    rows
 }
 
 /// Statistics of cost-based revival.
@@ -220,10 +225,11 @@ struct State<F> {
     usage: Array1<F>,
     /// `None` with a single cluster, which is never revived.
     removal: Option<Removal<F>>,
-    batch_sums: Array2<F>,
+    // Widen before summing so f32 observations retain a representable mean.
+    batch_sums: Array2<f64>,
     batch_counts: Array1<usize>,
     /// Sums and counts of the observations assigned during the last pass.
-    pass_sums: Option<(Array2<F>, Array1<usize>)>,
+    pass_sums: Option<(Array2<f64>, Array1<usize>)>,
 }
 
 impl<F: Float> State<F> {
@@ -257,11 +263,13 @@ impl<F: Float> State<F> {
         nearest: &[F],
         second: &[F],
     ) {
-        self.batch_sums.fill(F::zero());
+        self.batch_sums.fill(0.);
         self.batch_counts.fill(0);
         let Some(removal) = &mut self.removal else {
             for &i in rows {
-                self.batch_sums.row_mut(0).add_assign(&observations.row(i));
+                Zip::from(self.batch_sums.row_mut(0))
+                    .and(observations.row(i))
+                    .for_each(|s, &x| *s += x.to_f64().unwrap());
             }
             self.batch_counts[0] = rows.len();
             return;
@@ -271,7 +279,7 @@ impl<F: Float> State<F> {
 
         // Adds the observations of the clusters `first..first + counts.len()`, in batch order.
         let add = |first: usize,
-                   mut sums: ArrayViewMut2<F>,
+                   mut sums: ArrayViewMut2<f64>,
                    mut counts: ArrayViewMut1<usize>,
                    mut cost: ArrayViewMut1<F>,
                    mut axis_sums: ArrayViewMut2<F>,
@@ -283,7 +291,9 @@ impl<F: Float> State<F> {
                     continue;
                 }
                 let (j, x) = (label - first, observations.row(i));
-                sums.row_mut(j).add_assign(&x);
+                Zip::from(sums.row_mut(j))
+                    .and(&x)
+                    .for_each(|s, &v| *s += v.to_f64().unwrap());
                 counts[j] += 1;
                 let centroid = centroids.row(j);
                 let p = Zip::from(&x)
@@ -381,6 +391,7 @@ impl<F: Float> State<F> {
                 if count == 0 {
                     return;
                 }
+                let n = count as f64;
                 let count = F::cast(count);
                 let retained = if replace { F::zero() } else { *usage };
                 let mass = retained + alpha * count;
@@ -388,11 +399,14 @@ impl<F: Float> State<F> {
                 if weight == F::one() {
                     Zip::from(&mut centroid)
                         .and(&sum)
-                        .for_each(|c, &s| *c = s / count);
+                        .for_each(|c, &s| *c = F::cast(s / n));
                 } else {
-                    Zip::from(&mut centroid)
-                        .and(&sum)
-                        .for_each(|c, &s| *c = *c + weight * (s / count - *c));
+                    Zip::from(&mut centroid).and(&sum).for_each(|c, &s| {
+                        *c = F::cast(
+                            c.to_f64().unwrap()
+                                + weight.to_f64().unwrap() * (s / n - c.to_f64().unwrap()),
+                        )
+                    });
                 }
                 *usage = mass;
             });
@@ -481,7 +495,7 @@ impl<F: Float> State<F> {
             // Neither centroid keeps the observations it was assigned before the split.
             if let Some((sums, counts)) = &mut self.pass_sums {
                 for j in [source, target] {
-                    sums.row_mut(j).fill(F::zero());
+                    sums.row_mut(j).fill(0.);
                     counts[j] = 0;
                 }
             }
@@ -521,7 +535,7 @@ const ASSIGNMENT_CHUNK: usize = 256;
 /// threads costs more than it saves.
 const PARALLEL_WORK: usize = 1 << 20;
 
-/// Rank distances before narrowing them when the matrix-product formula overflows.
+/// Resolve ambiguous or overflowing scores using the original coordinates.
 fn direct_assignment<F: Float>(x: ArrayView1<F>, centroids: &Array2<F>) -> (usize, F, F) {
     let (mut label, mut first, mut second) = (0, f64::INFINITY, f64::INFINITY);
     for (j, c) in centroids.rows().into_iter().enumerate() {
@@ -562,6 +576,10 @@ fn assign<F: Float>(
         .into_iter()
         .map(|c| c.dot(&c) / F::cast(2))
         .collect();
+    // A dot product and the subtraction of the scores lose precision at the
+    // scale of the squared norms, even when both resulting scores are finite.
+    let max_half_norm = half_norms.iter().copied().fold(F::zero(), F::max);
+    let roundoff = F::epsilon() * F::cast(8. * (centroids.ncols() as f64 + 1.));
     let finite_centroids = half_norms.iter().all(|norm| norm.is_finite());
     let two = F::cast(2);
     let assign_chunk =
@@ -584,7 +602,10 @@ fn assign<F: Float>(
                 let x_norm = x.dot(&x);
                 let d1 = x_norm + two * s1;
                 let d2 = x_norm + two * s2;
-                if finite_centroids && d1.is_finite() && (centroids.nrows() == 1 || d2.is_finite())
+                if finite_centroids
+                    && d1.is_finite()
+                    && (centroids.nrows() == 1
+                        || (d2.is_finite() && s2 - s1 > roundoff * (x_norm + max_half_norm)))
                 {
                     labels[i] = label;
                     nearest[i] = d1.max(F::zero());
@@ -627,7 +648,8 @@ pub(crate) fn train<F: Float>(
     mut shuffle: impl FnMut(&mut [usize]),
 ) -> Array2<F> {
     let mut state = State::new(centroids, axes);
-    let n_epochs = recipe.epoch_rows.len();
+    let epochs = recipe.epoch_rows(observations.nrows());
+    let n_epochs = epochs.len();
     let batch_size = recipe.batch_size;
     let mut order: Vec<usize> = (0..observations.nrows()).collect();
     let mut labels = vec![0; batch_size];
@@ -635,7 +657,7 @@ pub(crate) fn train<F: Float>(
     let mut second = vec![F::zero(); batch_size];
     let mut step = 0;
 
-    for (epoch, &rows) in recipe.epoch_rows.iter().enumerate() {
+    for (epoch, rows) in epochs.enumerate() {
         shuffle(&mut order);
         if epoch == n_epochs - 1 {
             let (k, d) = state.centroids.dim();
@@ -678,10 +700,10 @@ pub(crate) fn train<F: Float>(
             .and(&counts)
             .for_each(|mut centroid, sum, &count| {
                 if count > 0 {
-                    let count = F::cast(count);
+                    let n = count as f64;
                     Zip::from(&mut centroid)
                         .and(&sum)
-                        .for_each(|c, &s| *c = s / count);
+                        .for_each(|c, &s| *c = F::cast(s / n));
                 }
             });
     }
@@ -736,6 +758,15 @@ impl<F: Float, R: Rng + Clone, DA: Data<Elem = F>, T> Fit<ArrayBase<DA, Ix2>, T,
                 return Err(EMeansError::NonFinite);
             }
         }
+        let recipe = Recipe::new(
+            n_samples,
+            n_clusters,
+            n_features,
+            self.n_epochs().to_f64().unwrap(),
+            self.batch_size(),
+            self.alpha0().map(|a| a.to_f64().unwrap()),
+        )?;
+
         // The mean, accumulated in f64, centres the distance computations.
         let mut mean = Array1::zeros(n_features);
         for (m, column) in mean.iter_mut().zip(observations.columns()) {
@@ -754,14 +785,6 @@ impl<F: Float, R: Rng + Clone, DA: Data<Elem = F>, T> Fit<ArrayBase<DA, Ix2>, T,
             .init_method()
             .run(&L2Dist, n_clusters, observations, &mut rng);
         let axes = random_axes(n_clusters, n_features, &mut rng);
-        let recipe = Recipe::new(
-            n_samples,
-            n_clusters,
-            n_features,
-            self.n_epochs().to_f64().unwrap(),
-            self.batch_size(),
-            self.alpha0().map(|a| a.to_f64().unwrap()),
-        );
         let centroids = train(
             observations,
             mean.view(),
@@ -773,9 +796,10 @@ impl<F: Float, R: Rng + Clone, DA: Data<Elem = F>, T> Fit<ArrayBase<DA, Ix2>, T,
 
         // Assign every observation to the final centroids, then recompute the distance to the
         // assigned centroid directly, without cancellation.
-        let mut cluster_count = Array1::zeros(n_clusters);
-        let mut inertia = F::zero();
+        let mut cluster_count = Array1::<usize>::zeros(n_clusters);
+        let mut inertia = 0f64;
         let chunk = FINAL_ASSIGNMENT_CHUNK.min(n_samples);
+        let mut distances = vec![0f64; chunk];
         let (mut labels, mut nearest, mut second) = (
             vec![0; chunk],
             vec![F::zero(); chunk],
@@ -797,18 +821,26 @@ impl<F: Float, R: Rng + Clone, DA: Data<Elem = F>, T> Fit<ArrayBase<DA, Ix2>, T,
                 &mut second[..len],
             );
             Zip::from(observations.slice(s![start..start + len, ..]).rows())
-                .and(ArrayViewMut1::from(&mut *nearest))
+                .and(ArrayViewMut1::from(&mut distances[..len]))
                 .and(ArrayView1::from(&*labels))
-                .par_for_each(|x, dist, &c| *dist = L2Dist.rdistance(x, centroids.row(c)));
-            for (&c, &dist) in labels.iter().zip(nearest.iter()) {
-                cluster_count[c] += F::one();
+                .par_for_each(|x, dist, &c| {
+                    *dist = x
+                        .iter()
+                        .zip(centroids.row(c))
+                        .map(|(&v, &center)| {
+                            (v.to_f64().unwrap() - center.to_f64().unwrap()).powi(2)
+                        })
+                        .sum();
+                });
+            for (&c, &dist) in labels.iter().zip(&distances[..len]) {
+                cluster_count[c] += 1;
                 inertia += dist;
             }
         }
-        let inertia = inertia / F::cast(n_samples);
+        let inertia = F::cast(inertia / n_samples as f64);
         Ok(KMeans::from_parts(
             centroids,
-            cluster_count,
+            cluster_count.mapv(F::cast),
             inertia,
             L2Dist,
         ))
@@ -821,6 +853,7 @@ mod tests {
     use crate::{EMeansParamsError, KMeansInit};
     use approx::assert_abs_diff_eq;
     use linfa_datasets::generate;
+    use linfa_nn::distance::Distance;
     use ndarray::{array, concatenate, Array, Axis};
     use ndarray_rand::rand_distr::Uniform;
     use ndarray_rand::RandomExt;
@@ -852,10 +885,10 @@ mod tests {
             ((7, 3, 2, 0.1, None, None), 1, 0.3587217771159707, &[1]),
         ];
         for ((n, k, d, t, batch, alpha0), expected_batch, expected_alpha0, rows) in cases {
-            let recipe = Recipe::new(n, k, d, t, batch, alpha0);
+            let recipe = Recipe::new(n, k, d, t, batch, alpha0).unwrap();
             assert_eq!(recipe.batch_size, expected_batch);
             assert_abs_diff_eq!(recipe.alpha0, expected_alpha0, epsilon = 1e-12);
-            assert_eq!(recipe.epoch_rows, rows);
+            assert_eq!(recipe.epoch_rows(n).collect::<Vec<_>>(), rows);
             let steps: usize = rows.iter().map(|r| r.div_ceil(expected_batch)).sum();
             assert_eq!(recipe.total_steps, steps);
         }
@@ -863,6 +896,12 @@ mod tests {
 
     #[test]
     fn epoch_rows_and_rounding() {
+        let epoch_rows = |n, t| {
+            Recipe::new(n, 1, 1, t, None, None)
+                .unwrap()
+                .epoch_rows(n)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(epoch_rows(10, 2.5), [10, 5, 10]);
         // Half rows round to even, as in the reference implementation.
         assert_eq!(epoch_rows(10, 0.25), [2]);
@@ -880,7 +919,8 @@ mod tests {
         let recipe = Recipe {
             batch_size: 1,
             alpha0: 0.5,
-            epoch_rows: vec![10],
+            full_epochs: 1,
+            partial_rows: 0,
             total_steps: 10,
         };
         assert_abs_diff_eq!(recipe.alpha(0), 0.5);
@@ -1180,6 +1220,70 @@ mod tests {
         assert_eq!(model.centroids(), &centers);
         assert_eq!(model.cluster_count(), &counts);
         assert_abs_diff_eq!(model.inertia(), (n - 1) as f64 / n as f64, epsilon = 1e-14);
+    }
+
+    #[test]
+    fn widely_separated_exact_matches_agree_with_prediction() {
+        let x = array![[0f32], [1.], [10_000_000.]];
+        let model = EMeans::params(3)
+            .init_method(KMeansInit::Precomputed(x.clone()))
+            .n_epochs(1.)
+            .batch_size(3)
+            .fit(&DatasetBase::from(x.clone()))
+            .unwrap();
+        assert_eq!(model.centroids(), &x);
+        assert_eq!(model.predict(&x), array![0, 1, 2]);
+        assert_eq!(model.cluster_count(), &array![1., 1., 1.]);
+        assert_eq!(model.inertia(), 0.);
+    }
+
+    #[test]
+    fn repeated_f32_values_preserve_the_mean() {
+        for (value, rows) in [(1_000_000.25f32, 4096), (f32::MAX, 2)] {
+            let x = Array2::from_elem((rows, 1), value);
+            let m = EMeans::params(1)
+                .n_epochs(1.)
+                .batch_size(rows)
+                .fit(&DatasetBase::from(x))
+                .unwrap();
+            assert_eq!(m.centroids()[[0, 0]], value);
+            assert_eq!(m.inertia(), 0.);
+        }
+    }
+
+    #[test]
+    fn f32_mean_inertia_can_fit_when_the_sum_overflows() {
+        let a = 2f32.powi(63);
+        let x = array![[-a], [a], [-a], [a]];
+        let m = EMeans::params(1)
+            .n_epochs(1.)
+            .batch_size(4)
+            .fit(&DatasetBase::from(x))
+            .unwrap();
+        assert_eq!(m.centroids()[[0, 0]], 0.);
+        assert_eq!(m.inertia(), a * a);
+    }
+
+    #[test]
+    fn fractional_epoch_visits_at_least_one_row() {
+        let x = array![[1f64], [1.]];
+        let m = EMeans::params(1)
+            .init_method(KMeansInit::Precomputed(array![[100.]]))
+            .n_epochs(0.1)
+            .fit(&DatasetBase::from(x))
+            .unwrap();
+        assert_eq!(m.centroids()[[0, 0]], 1.);
+    }
+
+    #[test]
+    fn unrepresentable_schedule_returns_an_error() {
+        let x = DatasetBase::from(array![[0f64], [2.]]);
+        for epochs in [f64::MAX, (usize::MAX / 2 + 1) as f64] {
+            assert!(matches!(
+                EMeans::params(1).n_epochs(epochs).batch_size(1).fit(&x),
+                Err(EMeansError::ScheduleTooLarge)
+            ));
+        }
     }
 
     #[test]
