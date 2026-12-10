@@ -181,7 +181,14 @@ fn e_means_bench(c: &mut Criterion) {
     for (n_samples, n_features) in [(10_000, 5), (100_000, 10)] {
         let rng = &mut rng;
         let centroids = Array2::random_using((n_clusters, n_features), Uniform::new(-5., 5.), rng);
-        let dataset = DatasetBase::from(generate::blobs(n_samples / n_clusters, &centroids, rng));
+        let mut records = generate::blobs(n_samples / n_clusters, &centroids, rng);
+        let remainder = n_samples % n_clusters;
+        if remainder > 0 {
+            let extra = generate::blobs(1, &centroids.slice(ndarray::s![..remainder, ..]), rng);
+            records.append(ndarray::Axis(0), extra.view()).unwrap();
+        }
+        assert_eq!(records.nrows(), n_samples);
+        let dataset = DatasetBase::from(records);
         let id = format!("{n_features}feats-{n_samples}samples-{n_clusters}clusters");
 
         let mut stats = Stats::default();
