@@ -13,6 +13,7 @@ You can find a roadmap (and a selection of good first issues)
 
 `linfa-clustering` currently provides implementation of the following clustering algorithms, in addition to a couple of helper functions: 
 - K-Means
+- e-means (mini-batch K-Means with moving averages, for large datasets)
 - DBSCAN
 - Approximated DBSCAN (Currently an alias for DBSCAN, due to its superior performance)
 - Gaussian Mixture Model
