@@ -521,6 +521,24 @@ const ASSIGNMENT_CHUNK: usize = 256;
 /// threads costs more than it saves.
 const PARALLEL_WORK: usize = 1 << 20;
 
+/// Rank distances before narrowing them when the matrix-product formula overflows.
+fn direct_assignment<F: Float>(x: ArrayView1<F>, centroids: &Array2<F>) -> (usize, F, F) {
+    let (mut label, mut first, mut second) = (0, f64::INFINITY, f64::INFINITY);
+    for (j, c) in centroids.rows().into_iter().enumerate() {
+        let norm = x.iter().zip(c).fold(0.0_f64, |norm, (&x, &c)| {
+            norm.hypot(x.to_f64().unwrap() - c.to_f64().unwrap())
+        });
+        if norm < first {
+            second = first;
+            first = norm;
+            label = j;
+        } else if norm < second {
+            second = norm;
+        }
+    }
+    (label, F::cast(first * first), F::cast(second * second))
+}
+
 /// Assign the observations `rows` to their closest centroid: write its index, the squared
 /// distance to it and the squared distance to the second closest centroid (infinite with a
 /// single centroid). Ties go to the lowest index.
@@ -544,6 +562,7 @@ fn assign<F: Float>(
         .into_iter()
         .map(|c| c.dot(&c) / F::cast(2))
         .collect();
+    let finite_centroids = half_norms.iter().all(|norm| norm.is_finite());
     let two = F::cast(2);
     let assign_chunk =
         |rows: &[usize], labels: &mut [usize], nearest: &mut [F], second: &mut [F]| {
@@ -552,7 +571,6 @@ fn assign<F: Float>(
             let dots = x.dot(&centered.t());
             for (i, (x, dots)) in x.rows().into_iter().zip(dots.rows()).enumerate() {
                 let (mut label, mut s1, mut s2) = (0, F::infinity(), F::infinity());
-                let dots = dots.as_slice().unwrap();
                 for (j, (&dot, &half_norm)) in dots.iter().zip(&half_norms).enumerate() {
                     let score = half_norm - dot;
                     if score < s1 {
@@ -564,9 +582,17 @@ fn assign<F: Float>(
                     }
                 }
                 let x_norm = x.dot(&x);
-                labels[i] = label;
-                nearest[i] = (x_norm + two * s1).max(F::zero());
-                second[i] = (x_norm + two * s2).max(F::zero());
+                let d1 = x_norm + two * s1;
+                let d2 = x_norm + two * s2;
+                if finite_centroids && d1.is_finite() && (centroids.nrows() == 1 || d2.is_finite())
+                {
+                    labels[i] = label;
+                    nearest[i] = d1.max(F::zero());
+                    second[i] = d2.max(F::zero());
+                } else {
+                    (labels[i], nearest[i], second[i]) =
+                        direct_assignment(observations.row(rows[i]), centroids);
+                }
             }
         };
     if rows.len().saturating_mul(centroids.len()) < PARALLEL_WORK {
@@ -919,7 +945,11 @@ mod tests {
         let axis = removal.axis_scale * norm_f64(removal.axis_sums.row(2));
         assert_abs_diff_eq!(axis, 0.5 * 8., epsilon = 1e-12);
         let (mass, c) = (state.usage[2], state.centroids[(2, 0)]);
+        state.pass_sums = Some((array![[2., 4.], [6., 8.], [10., 12.]], array![2, 2, 2]));
         state.revive();
+        let (sums, counts) = state.pass_sums.as_ref().unwrap();
+        assert_eq!(sums, &array![[0., 0.], [6., 8.], [0., 0.]]);
+        assert_eq!(counts, &array![0, 2, 0]);
         let spread = (2. * axis / mass / PI).sqrt();
         let mut moved = [state.centroids[(2, 0)], state.centroids[(0, 0)]];
         moved.sort_by(f64::total_cmp);
@@ -1112,6 +1142,69 @@ mod tests {
             assert!(model.centroids().iter().all(|c| c.is_finite()));
             assert!(model.inertia().is_finite());
         }
+    }
+
+    #[test]
+    fn parallel_fit_matches_known_clusters() {
+        let (k, d) = (33, 16);
+        let n = 64 * k + 1;
+        let centers = Array2::from_shape_fn(
+            (k, d),
+            |(j, col)| {
+                if col == 0 {
+                    (8 * j) as f64
+                } else {
+                    0.
+                }
+            },
+        );
+        // Both parallel paths have a short final chunk. Each cluster has
+        // 32 pairs at offsets +/-1; the final row is exactly at the last center.
+        let mut x = Array2::zeros((n, d));
+        for i in 0..n - 1 {
+            let offset = if (i / k) % 2 == 0 { -1. } else { 1. };
+            x[(i, 0)] = centers[(i % k, 0)] + offset;
+        }
+        x[(n - 1, 0)] = centers[(k - 1, 0)];
+        let mut init = centers.clone();
+        init.column_mut(0).mapv_inplace(|v| v + 2.);
+        let model = EMeans::params(k)
+            .init_method(KMeansInit::Precomputed(init))
+            .batch_size(n)
+            .n_epochs(1.)
+            .fit(&DatasetBase::from(x))
+            .unwrap();
+
+        let mut counts = Array1::from_elem(k, 64.);
+        counts[k - 1] = 65.;
+        assert_eq!(model.centroids(), &centers);
+        assert_eq!(model.cluster_count(), &counts);
+        assert_abs_diff_eq!(model.inertia(), (n - 1) as f64 / n as f64, epsilon = 1e-14);
+    }
+
+    #[test]
+    fn f32_overflow_preserves_exact_matches() {
+        let a = 2.0_f32.powi(70);
+        let centers = array![[-a], [a]];
+        let observations = array![[-a], [a], [3. * a], [0.]];
+        let mean = array![0.];
+        let mut labels = [usize::MAX; 4];
+        let mut nearest = [f32::NAN; 4];
+        let mut second = [f32::NAN; 4];
+        assign(
+            &observations.view(),
+            &[0, 1, 2, 3],
+            &mean.view(),
+            &centers,
+            &mut labels,
+            &mut nearest,
+            &mut second,
+        );
+        // For the last two rows both squared distances overflow f32.
+        // Keep their true ordering, including the tie at zero.
+        assert_eq!(labels, [0, 1, 1, 0]);
+        assert_eq!(nearest, [0., 0., f32::INFINITY, f32::INFINITY]);
+        assert_eq!(second, [f32::INFINITY; 4]);
     }
 
     /// Values whose squares overflow `f32` do not panic.
