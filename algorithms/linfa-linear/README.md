@@ -10,6 +10,7 @@
 
 `linfa-linear` currently provides an implementation of the following regression algorithms: 
 - Ordinary Least Squares
+- Ridge regression with optional sample weights
 - Generalized Linear Models (GLM)
 
 ## Examples
