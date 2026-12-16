@@ -61,8 +61,8 @@ pub struct LinearRegression {
 )]
 /// A fitted linear regression model which can be used for making predictions.
 pub struct FittedLinearRegression<F> {
-    intercept: F,
-    params: Array1<F>,
+    pub(crate) intercept: F,
+    pub(crate) params: Array1<F>,
 }
 
 impl Default for LinearRegression {
@@ -133,7 +133,10 @@ impl<F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = F>>
 
 /// Find the b that minimizes the 2-norm of X b - y
 /// by using the least_squares solver from ndarray-linalg
-fn solve_least_squares<F>(mut X: Array<F, Ix2>, mut y: Array<F, Ix1>) -> Result<Array1<F>, F>
+pub(crate) fn solve_least_squares<F>(
+    mut X: Array<F, Ix2>,
+    mut y: Array<F, Ix1>,
+) -> Result<Array1<F>, F>
 where
     F: Float,
 {
