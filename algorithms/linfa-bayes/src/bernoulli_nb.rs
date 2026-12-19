@@ -206,13 +206,13 @@ where
 mod tests {
     use super::{BernoulliNb, NaiveBayes, Result};
     use linfa::{
-        traits::{Fit, Predict},
-        DatasetView,
+        traits::{Fit, FitWith, Predict},
+        DatasetView, Error,
     };
 
     use crate::{BernoulliNbParams, BernoulliNbValidParams};
     use approx::assert_abs_diff_eq;
-    use ndarray::array;
+    use ndarray::{array, Axis};
     use std::collections::HashMap;
 
     #[test]
@@ -251,6 +251,39 @@ mod tests {
         for (key, value) in jll.iter() {
             assert_abs_diff_eq!(value, expected.get(key).unwrap(), epsilon = 1e-6);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_bnb_fit_with() -> Result<()> {
+        let x = array![
+            [-2., -1.],
+            [-1., -1.],
+            [-1., -2.],
+            [1., 1.],
+            [1., 2.],
+            [2., 1.]
+        ];
+        let y = array![1, 1, 1, 2, 2, 2];
+
+        let clf = BernoulliNb::params();
+
+        let model = x
+            .axis_chunks_iter(Axis(0), 2)
+            .zip(y.axis_chunks_iter(Axis(0), 2))
+            .map(|(a, b)| DatasetView::new(a, b))
+            .try_fold(None, |current, d| clf.fit_with(current, &d).map(Some))?
+            .ok_or(Error::NotEnoughSamples)?;
+
+        let pred = model.predict(&x);
+
+        assert_abs_diff_eq!(pred, y);
+
+        // Computed with sklearn.naive_bayes.BernoulliNB, same as a single fit
+        let (proba, _) = model.predict_proba(array![[0., 0.], [1., 1.]].view());
+        let expected = array![[16. / 17., 1. / 17.], [1. / 17., 16. / 17.]];
+        assert_abs_diff_eq!(proba, expected, epsilon = 1e-6);
 
         Ok(())
     }
