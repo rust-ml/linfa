@@ -386,6 +386,33 @@ mod tests {
     }
 
     #[test]
+    fn test_gnb_predict_proba_far_from_training() -> Result<()> {
+        let x = array![
+            [-2., -1.],
+            [-1., -1.],
+            [-1., -2.],
+            [1., 1.],
+            [1., 2.],
+            [2., 1.]
+        ];
+        let y = array![1, 1, 1, 2, 2, 2];
+        let data = DatasetView::new(x.view(), y.view());
+        let fitted_clf = GaussianNb::params().fit(&data)?;
+
+        // The joint log-likelihoods are near -45000, whose exp underflows to 0
+        let test = array![[100., 100.], [-100., -100.]];
+        // scikit-learn 1.10.0's GaussianNB on the same data, rounded
+        let expected_log_proba = array![[-2400., 0.], [0., -2400.]];
+
+        let (log_proba, _) = fitted_clf.predict_log_proba(test.view());
+        assert_abs_diff_eq!(log_proba, expected_log_proba, epsilon = 1e-4);
+        let (proba, _) = fitted_clf.predict_proba(test.view());
+        assert_abs_diff_eq!(proba, array![[0., 1.], [1., 0.]], epsilon = 1e-10);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_gnb_fit_with() -> Result<()> {
         let x = array![
             [-2., -1.],
