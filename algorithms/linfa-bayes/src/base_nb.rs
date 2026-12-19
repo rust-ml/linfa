@@ -66,12 +66,16 @@ where
             .and(&classes)
             .for_each(|mut jll, &class| jll.assign(log_likelihood.get(class).unwrap()));
 
-        let log_prob_x = log_prob_mat
+        // Shift each row by its maximum before exp, so the sum cannot underflow to 0
+        let max = log_prob_mat
+            .map_axis(Axis(1), |row| row.fold(F::neg_infinity(), |a, &b| a.max(b)))
+            .insert_axis(Axis(1));
+        let log_prob_x = (&log_prob_mat - &max)
             .mapv(|x| x.exp())
             .sum_axis(Axis(1))
+            .insert_axis(Axis(1))
             .mapv(|x| x.ln())
-            .into_shape_with_order((n_samples, 1))
-            .unwrap();
+            + &max;
 
         (log_prob_mat - log_prob_x, classes)
     }
