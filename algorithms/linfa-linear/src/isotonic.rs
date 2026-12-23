@@ -1,7 +1,7 @@
 //! Isotonic
 #![allow(non_snake_case)]
 use crate::error::{LinearError, Result};
-use ndarray::{s, stack, Array1, ArrayBase, Axis, Data, Ix1, Ix2};
+use ndarray::{stack, Array1, ArrayBase, Axis, Data, Ix1, Ix2};
 #[cfg(feature = "serde")]
 use serde_crate::{Deserialize, Serialize};
 
@@ -55,9 +55,8 @@ where
             AvB_zero /= W_B_zero;
 
             // Step 2.1
-            let mut AvB_minus = *V.last().unwrap_or(&F::neg_infinity());
-            while !V.is_empty() && AvB_zero < AvB_minus {
-                AvB_minus = V.pop().unwrap();
+            while V.last().is_some_and(|&AvB_minus| AvB_zero < AvB_minus) {
+                let AvB_minus = V.pop().unwrap();
                 let W_B_minus = W.pop().unwrap();
                 i = J_index[J_index[l] - 1];
                 J_index[l] = i;
@@ -160,30 +159,33 @@ impl<F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = F>>
         let rho = DatasetBase::from(stack![Axis(1), x, y]).pearson_correlation();
         let increasing = rho.get_coeffs()[0] >= F::zero();
 
-        // sort data
-        let mut indices = argsort_by(&x, |a, b| a.partial_cmp(b).unwrap_or(Ordering::Greater));
-        if !increasing {
-            indices.reverse();
-        };
+        // sort data, samples with the same x by falling y, so that `pva` pools them
+        let mut indices: Vec<usize> = (0..n).collect();
+        indices.sort_unstable_by(|&i, &j| {
+            let by_x = x[i].partial_cmp(&x[j]).unwrap_or(Ordering::Greater);
+            let by_x = if increasing { by_x } else { by_x.reverse() };
+            by_x.then(y[j].partial_cmp(&y[i]).unwrap_or(Ordering::Greater))
+        });
 
         // Construct response value using particular algorithm
-        let (V, J_index) = pva(&y, dataset.weights(), &indices);
-        let response = Array1::from_vec(V.clone());
+        let (mut V, J_index) = pva(&y, dataset.weights(), &indices);
 
-        // Construct regressor array
+        // Construct regressor array, the last x of every block
         let mut W = Vec::<F>::new();
         let mut i = 0;
         while i < n {
             let j = J_index[i];
-            let x = X
-                .slice(s![i..=j, -1])
-                .into_iter()
-                .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Greater))
-                .unwrap();
-            W.push(*x);
+            W.push(x[indices[j]]);
             i = j + 1
         }
-        let regressor = Array1::from_vec(W.clone());
+
+        // `predict` needs a rising regressor
+        if !increasing {
+            V.reverse();
+            W.reverse();
+        }
+        let response = Array1::from_vec(V);
+        let regressor = Array1::from_vec(W);
 
         Ok(FittedIsotonicRegression {
             regressor,
@@ -216,16 +218,6 @@ where
     }
     avg /= wsum;
     (avg, wsum)
-}
-
-fn argsort_by<S, F>(arr: &ArrayBase<S, Ix1>, mut compare: F) -> Vec<usize>
-where
-    S: Data,
-    F: FnMut(&S::Elem, &S::Elem) -> Ordering,
-{
-    let mut indices: Vec<usize> = (0..arr.len()).collect();
-    indices.sort_unstable_by(move |&i, &j| compare(&arr[i], &arr[j]));
-    indices
 }
 
 impl<F: Float, D: Data<Elem = F>> PredictInplace<ArrayBase<D, Ix2>, Array1<F>>
@@ -343,13 +335,13 @@ mod tests {
     fn best_example1_decr() {
         let reg = IsotonicRegression::default();
         let (X, y, regr, resp, yy, V, w) = (
-            array![[7.5], [7.5], [6.], [3.3], [3.3], [3.3]], // X
-            array![4., 5., 1., 6., 8., 7.0],                 // y
-            array![7.5, 3.3, 3.3],
-            array![10.0 / 3.0, 7., 7.],
-            array![7., 7., 7., 7., 7., 7.],     // predict X
-            array![[2.], [3.], [3.3], [7.]],    // newX
-            array![10. / 3., 10. / 3., 7., 7.], // predict newX
+            array![[7.5], [7.5], [6.], [3.3], [3.3], [3.3]],  // X
+            array![4., 5., 1., 6., 8., 7.0],                  // y
+            array![3.3, 6.],                                  // regressor
+            array![7., 10.0 / 3.0],                           // response
+            array![10. / 3., 10. / 3., 10. / 3., 7., 7., 7.], // predict X
+            array![[2.], [3.], [3.3], [7.]],                  // newX
+            array![7., 7., 7., 10. / 3.],                     // predict newX
         );
 
         let dataset = Dataset::new(X, y);
@@ -399,13 +391,22 @@ mod tests {
     #[test]
     fn example2_decr() {
         let reg = IsotonicRegression::default();
-        let v1 = 11. / 3.;
         let (X, y, regr, resp, yy) = (
             array![[9.0], [8.], [7.], [6.], [5.], [4.], [3.], [2.], [1.]],
             array![1., 2., 6., 2., 1., 2., 8., 2., 1.0],
-            array![9., 8., 7., 3.],
-            array![1., 2., 2.75, v1],
-            array![v1, v1, v1, v1, v1, v1, v1, 1., 1.],
+            array![1., 4., 8., 9.],
+            array![11. / 3., 2.75, 2., 1.],
+            array![
+                1.,
+                2.,
+                2.1875,
+                2.375,
+                2.5625,
+                2.75,
+                55. / 18.,
+                121. / 36.,
+                11. / 3.
+            ],
         );
 
         let dataset = Dataset::new(X, y);
@@ -416,5 +417,39 @@ mod tests {
 
         let result = model.predict(dataset.records());
         assert_abs_diff_eq!(result, &yy, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn pools_only_violating_blocks() {
+        let reg = IsotonicRegression::default();
+        let dataset = Dataset::new(
+            array![[1.0f64], [2.], [3.], [4.], [5.]],
+            array![1., 4., 5., 1., 6.],
+        );
+
+        let model = reg.fit(&dataset).unwrap();
+        assert_abs_diff_eq!(model.regressor, &array![1., 4., 5.], epsilon = 1e-12);
+        assert_abs_diff_eq!(model.response, &array![1., 10. / 3., 6.], epsilon = 1e-12);
+    }
+
+    #[test]
+    fn sample_order_does_not_matter() {
+        let reg = IsotonicRegression::default();
+        let sorted = Dataset::new(
+            array![[1.0f64], [2.], [2.], [2.], [3.], [4.]],
+            array![1., 2., 3., 4., 5., 7.],
+        );
+        let shuffled = Dataset::new(
+            array![[3.0f64], [2.], [4.], [2.], [1.], [2.]],
+            array![5., 3., 7., 2., 1., 4.],
+        );
+
+        let model = reg.fit(&sorted).unwrap();
+        let result = model.predict(sorted.records());
+        assert_abs_diff_eq!(result, &array![1., 3., 3., 3., 5., 7.], epsilon = 1e-12);
+
+        let model = reg.fit(&shuffled).unwrap();
+        let result = model.predict(sorted.records());
+        assert_abs_diff_eq!(result, &array![1., 3., 3., 3., 5., 7.], epsilon = 1e-12);
     }
 }
