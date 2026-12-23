@@ -39,3 +39,7 @@ ndarray-rand = "0.15"
 [[bench]]
 name = "gaussian"
 harness = false
+
+[[bench]]
+name = "kernel"
+harness = false
