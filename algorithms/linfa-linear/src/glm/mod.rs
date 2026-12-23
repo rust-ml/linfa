@@ -173,7 +173,7 @@ impl<A: Float> CostFunction for TweedieProblem<'_, A> {
     // This function calculates the value of the objective function we are trying
     // to minimize,
     //
-    // 0.5 * (deviance(y, ypred) + alpha * |p|_2) / n_samples
+    // 0.5 * (deviance(y, ypred) + alpha * |p|_2^2) / n_samples
     //
     // - `p` is the parameter we are optimizing (coefficients and intercept)
     // - `alpha` is the regularization hyperparameter
