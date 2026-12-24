@@ -14,6 +14,7 @@
 //!
 //! Right now `linfa-clustering` provides the following clustering algorithms:
 //! * [K-Means](KMeans)
+//! * [e-means](EMeans), a mini-batch alternative to K-Means for large datasets
 //! * [DBSCAN](Dbscan)
 //! * [Approximated DBSCAN](AppxDbscan) (Currently an alias for DBSCAN, due to its superior
 //!   performance)
@@ -22,12 +23,14 @@
 //!
 //! Implementation choices, algorithmic details and tutorials can be found in the page dedicated to the specific algorithms.
 mod dbscan;
+mod e_means;
 mod gaussian_mixture;
 #[allow(clippy::new_ret_no_self)]
 mod k_means;
 mod optics;
 
 pub use dbscan::*;
+pub use e_means::*;
 pub use gaussian_mixture::*;
 pub use k_means::*;
 pub use optics::*;
