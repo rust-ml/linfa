@@ -1,11 +1,12 @@
 //! Linear decision trees
 //!
-use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use linfa::dataset::AsSingleTargets;
-use ndarray::{Array1, ArrayBase, ArrayView1, Axis, Data, Ix1, Ix2};
+use ndarray::{Array1, ArrayBase, ArrayView1, Data, Ix1, Ix2};
+
+use crate::common::{RowMask, SortedIndex};
 
 use super::NodeIter;
 use super::Tikz;
@@ -20,59 +21,6 @@ use linfa::{
 
 #[cfg(feature = "serde")]
 use serde_crate::{Deserialize, Serialize};
-
-/// RowMask tracks observations
-///
-/// The decision tree algorithm splits observations at a certain split value for a specific feature. The
-/// left and right children can then only use a certain number of observations. In order to track
-/// that, the observations are masked with a boolean vector, hiding all observations which are not
-/// applicable in a lower tree.
-struct RowMask {
-    mask: Vec<bool>,
-    nsamples: usize,
-}
-
-impl RowMask {
-    /// Generates a RowMask without hidden observations
-    ///
-    /// ### Parameters
-    ///
-    /// * `nsamples`: the total number of observations
-    ///
-    fn all(nsamples: usize) -> Self {
-        RowMask {
-            mask: vec![true; nsamples],
-            nsamples,
-        }
-    }
-
-    /// Generates a RowMask where all observations are hidden
-    ///
-    /// ### Parameters
-    ///
-    /// * `nsamples`: the total number of observations
-    fn none(nsamples: usize) -> Self {
-        RowMask {
-            mask: vec![false; nsamples],
-            nsamples: 0,
-        }
-    }
-
-    /// Sets the observation at the specified index as visible
-    ///
-    /// ### Parameters
-    ///
-    /// * `idx`: the index of the observation to turn visible
-    ///
-    /// ### Panics
-    ///
-    /// If `idx` is out of bounds
-    ///
-    fn mark(&mut self, idx: usize) {
-        self.mask[idx] = true;
-        self.nsamples += 1;
-    }
-}
 
 /// A stable, sorted view of the label space of a dataset.
 ///
@@ -132,41 +80,6 @@ impl<L: Label> ClassIndex<L> {
         }
 
         freqs
-    }
-}
-
-/// Sorted values of observations with indices (always for a particular feature)
-struct SortedIndex<'a, F: Float> {
-    feature_name: &'a str,
-    sorted_values: Vec<(usize, F)>,
-}
-
-impl<'a, F: Float> SortedIndex<'a, F> {
-    /// Sorts the values of a given feature in ascending order
-    ///
-    /// ### Parameters
-    ///
-    /// * `x`: the observations to sort
-    /// * `feature_idx`: the index of the feature on whch to sort the data
-    /// * `feature_name`: the human readable name of the feature
-    ///
-    /// ### Returns
-    ///
-    /// A sorted vector of (index, value) pairs obtained by sorting the observations by
-    /// the value of the specified feature.
-    fn of_array_column(
-        x: &ArrayBase<impl Data<Elem = F>, Ix2>,
-        feature_idx: usize,
-        feature_name: &'a str,
-    ) -> Self {
-        let sliced_column: Vec<F> = x.index_axis(Axis(1), feature_idx).to_vec();
-        let mut pairs: Vec<(usize, F)> = sliced_column.into_iter().enumerate().collect();
-        pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Greater));
-
-        SortedIndex {
-            sorted_values: pairs,
-            feature_name,
-        }
     }
 }
 

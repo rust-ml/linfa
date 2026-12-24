@@ -33,11 +33,17 @@ linfa = { version = "0.9.0", path = "../.." }
 rand = { version = "0.8", features = ["small_rng"] }
 criterion = "0.5"
 approx = "0.5"
+serde_json = "1"
 linfa-datasets = { version = "0.9.0", path = "../../datasets/", features = [
+    "diabetes",
     "iris",
 ] }
 linfa = { version = "0.9.0", path = "../..", features = ["benchmarks"] }
 
 [[bench]]
 name = "decision_tree"
+harness = false
+
+[[bench]]
+name = "regression_tree"
 harness = false

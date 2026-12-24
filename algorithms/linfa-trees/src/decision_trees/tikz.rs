@@ -1,3 +1,5 @@
+use crate::common::{FOREST_PREAMBLE, STANDALONE_HEADER};
+
 use super::{DecisionTree, TreeNode};
 use linfa::{Float, Label};
 use std::collections::HashSet;
@@ -114,45 +116,11 @@ use std::fmt;
 impl<F: Float, L: Debug + Label> fmt::Display for Tikz<'_, F, L> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut out = if self.complete {
-            String::from(
-                r#"
-\documentclass[margin=10pt]{standalone}
-\usepackage{tikz,forest}
-\usetikzlibrary{arrows.meta}"#,
-            )
+            String::from(STANDALONE_HEADER)
         } else {
             String::from("")
         };
-        out.push_str(
-            r#"
-\forestset{
-default preamble={
-before typesetting nodes={
-  !r.replace by={[, coordinate, append]}
-},  
-where n children=0{
-  tier=word,
-}{  
-  %diamond, aspect=2,
-},  
-where level=0{}{
-  if n=1{
-    edge label={node[pos=.2, above] {Y}},
-  }{  
-    edge label={node[pos=.2, above] {N}},
-  }   
-},  
-for tree={
-  edge+={thick, -Latex},
-  s sep'+=2cm,
-  draw,
-  thick,
-  edge path'={ (!u) -| (.parent)},
-  align=center,
-}   
-}
-}"#,
-        );
+        out.push_str(FOREST_PREAMBLE);
 
         if self.complete {
             out.push_str(r#"\begin{document}"#);
