@@ -13,32 +13,10 @@ use crate::dataset::AsSingleTargets;
 use crate::dataset::{AsTargets, DatasetBase, Label, Labels, Pr, Records};
 use crate::error::{Error, Result};
 
-/// Return tuple of class index for each element of prediction and ground_truth
-fn map_prediction_to_idx<L: Label>(
-    prediction: &[L],
-    ground_truth: &[L],
-    classes: &[L],
-) -> Vec<Option<(usize, usize)>> {
-    // create a map from class label to index
-    let set = classes
-        .iter()
-        .enumerate()
-        .map(|(a, b)| (b, a))
-        .collect::<HashMap<_, usize>>();
-
-    // indices for every prediction
-    prediction
-        .iter()
-        .zip(ground_truth.iter())
-        .map(|(a, b)| set.get(&a).and_then(|x| set.get(&b).map(|y| (*x, *y))))
-        .collect::<Vec<Option<_>>>()
-}
-
 /// Confusion matrix for multi-label evaluation
 ///
-/// A confusion matrix shows predictions in a matrix, where rows correspond to target and columns
-/// to predicted. Diagonal entries are correct predictions, and everything off the
-/// diagonal is a miss-classification.
+/// Rows correspond to predicted labels and columns to ground truth.
+/// Diagonal entries are correct predictions. All other entries are misclassifications.
 #[derive(Clone, PartialEq)]
 pub struct ConfusionMatrix<A> {
     matrix: Array2<f32>,
@@ -50,15 +28,14 @@ impl<A> ConfusionMatrix<A> {
         self.matrix.shape() == [2, 2]
     }
 
-    /// Precision score, the number of correct classifications for the first class divided by total
-    /// number of items in the first class
+    /// Precision is the fraction of positive predictions that are correct.
     ///
     /// ## Binary confusion matrix
     /// For binary confusion matrices (2x2 size) the precision score is calculated for the first
     /// label and corresponds to
     ///
     /// ```ignore
-    /// true-label-1 / (true-label-1 + false-label-1)
+    /// TP / (TP + FP)
     /// ```
     ///
     /// ## Multilabel confusion matrix
@@ -78,12 +55,12 @@ impl<A> ConfusionMatrix<A> {
     /// // create confusion matrix
     /// let cm = prediction.confusion_matrix(&ground_truth).unwrap();
     ///
-    /// // print precision for label 0
+    /// // print precision for label 1
     /// println!("{:?}", cm.precision());
     /// ```
     pub fn precision(&self) -> f32 {
         if self.is_binary() {
-            self.matrix[(0, 0)] / (self.matrix[(0, 0)] + self.matrix[(1, 0)])
+            self.matrix[(0, 0)] / (self.matrix[(0, 0)] + self.matrix[(0, 1)])
         } else {
             self.split_one_vs_all()
                 .into_iter()
@@ -93,16 +70,14 @@ impl<A> ConfusionMatrix<A> {
         }
     }
 
-    /// Recall score, the number of correct classifications in the first class divided by the
-    /// number of classifications in the first class
-    ///
+    /// Recall is the fraction of actual positives that are correctly predicted.
     ///
     /// ## Binary confusion matrix
     /// For binary confusion matrices (2x2 size) the recall score is calculated for the first label
     /// and corresponds to
     ///
     /// ```ignore
-    /// true-label-1 / (true-label-1 + false-label-2)
+    /// TP / (TP + FN)
     /// ```
     ///
     /// ## Multilabel confusion matrix
@@ -123,12 +98,12 @@ impl<A> ConfusionMatrix<A> {
     /// // create confusion matrix
     /// let cm = prediction.confusion_matrix(&ground_truth).unwrap();
     ///
-    /// // print recall for label 0
+    /// // print recall for label 1
     /// println!("{:?}", cm.recall());
     /// ```
     pub fn recall(&self) -> f32 {
         if self.is_binary() {
-            self.matrix[(0, 0)] / (self.matrix[(0, 0)] + self.matrix[(0, 1)])
+            self.matrix[(0, 0)] / (self.matrix[(0, 0)] + self.matrix[(1, 0)])
         } else {
             self.split_one_vs_all()
                 .into_iter()
@@ -237,10 +212,10 @@ impl<A> ConfusionMatrix<A> {
     /// Split confusion matrix in N*(N-1)/2 one-vs-one binary confusion matrices
     pub fn split_one_vs_one(&self) -> Vec<ConfusionMatrix<bool>> {
         let n = self.members.len();
-        let mut cms = Vec::with_capacity(n * (n - 1) / 2);
+        let mut cms = Vec::with_capacity(n * n.saturating_sub(1) / 2);
 
         for i in 0..n {
-            for j in i..n {
+            for j in i + 1..n {
                 let tp = self.matrix[(i, i)];
                 let fp = self.matrix[(i, j)];
                 let _fn = self.matrix[(j, i)];
@@ -327,16 +302,16 @@ where
             classes.reverse();
         }
 
-        let indices = map_prediction_to_idx(
-            targets.as_slice().unwrap(),
-            ground_truth.as_slice().unwrap(),
-            &classes,
-        );
-
-        // count each index tuple in the confusion matrix
+        let indices: HashMap<_, _> = classes
+            .iter()
+            .enumerate()
+            .map(|(i, label)| (label, i))
+            .collect();
         let mut confusion_matrix = Array2::zeros((classes.len(), classes.len()));
-        for (i1, i2) in indices.into_iter().flatten() {
-            confusion_matrix[(i1, i2)] += 1.0;
+        for (prediction, actual) in targets.iter().zip(ground_truth) {
+            if let (Some(&row), Some(&column)) = (indices.get(prediction), indices.get(actual)) {
+                confusion_matrix[(row, column)] += 1.0;
+            }
         }
 
         Ok(ConfusionMatrix {
@@ -362,7 +337,7 @@ impl<L: Label, S: Data<Elem = L>, T: AsSingleTargets<Elem = L> + Labels<Elem = L
     ToConfusionMatrix<L, &DatasetBase<R, T>> for ArrayBase<S, Ix1>
 {
     fn confusion_matrix(&self, ground_truth: &DatasetBase<R, T>) -> Result<ConfusionMatrix<L>> {
-        ground_truth.confusion_matrix(self.view())
+        self.confusion_matrix(ground_truth.as_single_targets())
     }
 }
 
@@ -465,85 +440,97 @@ impl ReceiverOperatingCharacteristic {
 /// This contains Receiver-Operating-Characterstics curves and log loss as those only work for binary
 /// classification tasks.
 pub trait BinaryClassification<T> {
+    /// Computes the ROC curve. Both classes must be present, and there must
+    /// be one label per prediction.
     fn roc(&self, y: T) -> Result<ReceiverOperatingCharacteristic>;
+    /// Computes log loss for matching, non-empty predictions and labels.
     fn log_loss(&self, y: T) -> Result<f32>;
+}
+
+fn roc_curve(
+    probabilities: ArrayView1<'_, Pr>,
+    y: ArrayView1<'_, bool>,
+) -> Result<ReceiverOperatingCharacteristic> {
+    if probabilities.len() != y.len() {
+        return Err(Error::MismatchedShapes(probabilities.len(), y.len()));
+    }
+
+    let mut tuples = probabilities
+        .iter()
+        .zip(y.iter())
+        .filter_map(|(&score, &label)| (*score >= 0.0).then_some((*score, label)))
+        .collect::<Vec<_>>();
+
+    tuples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let (mut tp, mut fp) = (0.0, 0.0);
+    let mut tps_fps = Vec::new();
+    let mut thresholds = Vec::new();
+
+    for (s, t) in tuples {
+        // Only equal scores are tied. Even a small difference changes the ranking.
+        if thresholds.last() != Some(&s) {
+            tps_fps.push((tp, fp));
+            thresholds.push(s);
+        }
+
+        if t {
+            tp += 1.0;
+        } else {
+            fp += 1.0;
+        }
+    }
+    if tp == 0.0 || fp == 0.0 {
+        return Err(Error::NotEnoughSamples);
+    }
+    tps_fps.push((tp, fp));
+
+    for (true_count, false_count) in &mut tps_fps {
+        *true_count /= tp;
+        *false_count /= fp;
+    }
+
+    Ok(ReceiverOperatingCharacteristic {
+        curve: tps_fps,
+        thresholds,
+    })
+}
+
+fn log_loss(probabilities: ArrayView1<'_, Pr>, y: ArrayView1<'_, bool>) -> Result<f32> {
+    let len = probabilities.len();
+    if len != y.len() {
+        return Err(Error::MismatchedShapes(len, y.len()));
+    }
+    if len == 0 {
+        return Err(Error::NotEnoughSamples);
+    }
+
+    let sum: f32 = probabilities
+        .iter()
+        .map(|v| (*v).clamp(f32::EPSILON, 1. - f32::EPSILON))
+        .zip(y.iter())
+        .map(|(a, b)| if *b { -a.ln() } else { -(1. - a).ln() })
+        .sum();
+    Ok(sum / len as f32)
 }
 
 impl BinaryClassification<&[bool]> for &[Pr] {
     fn roc(&self, y: &[bool]) -> Result<ReceiverOperatingCharacteristic> {
-        let mut tuples = self
-            .iter()
-            .zip(y.iter())
-            .filter_map(|(a, b)| if **a >= 0.0 { Some((*a, *b)) } else { None })
-            .collect::<Vec<(Pr, bool)>>();
-
-        tuples.sort_unstable_by(&|a: &(Pr, _), b: &(Pr, _)| match a.0.partial_cmp(&b.0) {
-            Some(ord) => ord,
-            None => unreachable!(),
-        });
-
-        let (mut tp, mut fp) = (0.0, 0.0);
-        let mut tps_fps = Vec::new();
-        let mut thresholds = Vec::new();
-        let mut s0 = None;
-
-        for (s, t) in tuples {
-            // the first score always opens the curve, even when it is zero
-            if s0.is_none_or(|s0: f32| (*s - s0).abs() > 1e-10) {
-                tps_fps.push((tp, fp));
-                thresholds.push(s);
-                s0 = Some(*s);
-            }
-
-            if t {
-                tp += 1.0;
-            } else {
-                fp += 1.0;
-            }
-        }
-        tps_fps.push((tp, fp));
-
-        let (max_tp, max_fp) = (tp, fp);
-        for (tp, fp) in &mut tps_fps {
-            *tp /= max_tp;
-            *fp /= max_fp;
-        }
-
-        Ok(ReceiverOperatingCharacteristic {
-            curve: tps_fps,
-            thresholds: thresholds.into_iter().map(|x| *x).collect(),
-        })
+        roc_curve(aview1(self), aview1(y))
     }
 
     fn log_loss(&self, y: &[bool]) -> Result<f32> {
-        let probabilities = aview1(self);
-        probabilities.log_loss(y)
+        log_loss(aview1(self), aview1(y))
     }
 }
 
 impl<D: Data<Elem = Pr>> BinaryClassification<&[bool]> for ArrayBase<D, Ix1> {
     fn roc(&self, y: &[bool]) -> Result<ReceiverOperatingCharacteristic> {
-        self.as_slice().unwrap().roc(y)
+        roc_curve(self.view(), aview1(y))
     }
 
     fn log_loss(&self, y: &[bool]) -> Result<f32> {
-        assert_eq!(
-            self.len(),
-            y.len(),
-            "The number of predicted points must match the length of target."
-        );
-        let len = self.len();
-        if len == 0 {
-            Err(Error::NotEnoughSamples)
-        } else {
-            let sum: f32 = self
-                .iter()
-                .map(|v| (*v).clamp(f32::EPSILON, 1. - f32::EPSILON))
-                .zip(y.iter())
-                .map(|(a, b)| if *b { -a.ln() } else { -(1. - a).ln() })
-                .sum();
-            Ok(sum / len as f32)
-        }
+        log_loss(self.view(), aview1(y))
     }
 }
 
@@ -551,28 +538,18 @@ impl<R: Records, R2: Records, T: AsSingleTargets<Elem = bool>, T2: AsSingleTarge
     BinaryClassification<&DatasetBase<R, T>> for DatasetBase<R2, T2>
 {
     fn roc(&self, y: &DatasetBase<R, T>) -> Result<ReceiverOperatingCharacteristic> {
-        let targets = self.as_targets();
-        let targets = targets.as_slice().unwrap();
-        let y_targets = y.as_targets();
-        let y_targets = y_targets.as_slice().unwrap();
-
-        targets.roc(y_targets)
+        roc_curve(self.as_single_targets(), y.as_single_targets())
     }
 
-    /// Log loss of the probabilities of the binary target
     fn log_loss(&self, y: &DatasetBase<R, T>) -> Result<f32> {
-        let probabilities = self.as_single_targets();
-        let y_targets = y.as_targets();
-        let y_targets = y_targets.as_slice().unwrap();
-
-        probabilities.log_loss(y_targets)
+        log_loss(self.as_single_targets(), y.as_single_targets())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{BinaryClassification, ConfusionMatrix, ToConfusionMatrix};
-    use super::{Label, Pr};
+    use super::{DatasetBase, Error, Label, Pr};
     use approx::assert_abs_diff_eq;
     use ndarray::{array, Array1, Array2, ArrayView1};
     use rand::{distributions::Uniform, rngs::SmallRng, Rng, SeedableRng};
@@ -656,15 +633,10 @@ mod tests {
         assert_split_eq(
             &x,
             ConfusionMatrix::precision,
-            &array![1.0, 3. / 4.],
-            &labels,
-        );
-        assert_split_eq(
-            &x,
-            ConfusionMatrix::recall,
             &array![2.0 / 3.0, 1.0],
             &labels,
         );
+        assert_split_eq(&x, ConfusionMatrix::recall, &array![1.0, 3. / 4.], &labels);
         assert_split_eq(
             &x,
             ConfusionMatrix::f1_score,
@@ -697,9 +669,17 @@ mod tests {
         // per-class F1 = [2/3, 4/5, 1], mean = 0.822222 (the F of the means was 0.860215)
         assert_abs_diff_eq!(x.f1_score(), 0.822_222_2, epsilon = 1e-5);
 
-        // the averaging error affected every beta, not only beta = 1
-        assert_abs_diff_eq!(x.f_score(0.5), 0.821_548_9, epsilon = 1e-5);
-        assert_abs_diff_eq!(x.f_score(2.0), 0.849_206_4, epsilon = 1e-5);
+        // Class 0 has (precision, recall) = (1, 1/2), class 1 has (2/3, 1).
+        assert_abs_diff_eq!(
+            x.f_score(0.5),
+            (5. / 6. + 5. / 7. + 1.) / 3.,
+            epsilon = 1e-5
+        );
+        assert_abs_diff_eq!(
+            x.f_score(2.0),
+            (5. / 9. + 10. / 11. + 1.) / 3.,
+            epsilon = 1e-5
+        );
     }
 
     #[test]
@@ -826,19 +806,118 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
     fn log_loss_empty() {
         let ground_truth = &[];
         let predicted = ArrayView1::from(&[]).mapv(Pr::new);
-        predicted.log_loss(ground_truth).unwrap();
+        assert!(matches!(
+            predicted.log_loss(ground_truth),
+            Err(Error::NotEnoughSamples)
+        ));
     }
 
     #[test]
-    #[should_panic]
     fn log_loss_with_different_lengths() {
-        let ground_truth = &[false, false, false, false, true, true, true, true];
-        let predicted =
-            ArrayView1::from(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]).mapv(Pr::new);
-        predicted.log_loss(ground_truth).unwrap();
+        let scores = [Pr::even()];
+        assert!(matches!(
+            scores.as_slice().log_loss(&[false, true]),
+            Err(Error::MismatchedShapes(1, 2))
+        ));
+    }
+
+    #[test]
+    fn precision_and_recall_use_the_prediction_row_and_actual_column() {
+        let predicted = array![true, true, true, false];
+        let actual = array![true, false, false, false];
+        let cm = predicted.confusion_matrix(&actual).unwrap();
+        assert_abs_diff_eq!(cm.precision(), 1.0 / 3.0);
+        assert_abs_diff_eq!(cm.recall(), 1.0);
+        assert_abs_diff_eq!(cm.f_score(2.0), 5.0 / 7.0);
+    }
+
+    #[test]
+    fn dataset_and_array_ground_truth_agree() {
+        let predicted = array![true, true, false];
+        let actual = DatasetBase::new(Array2::<f32>::zeros((3, 1)), array![true, false, false]);
+        let expected = predicted.confusion_matrix(actual.targets()).unwrap();
+        assert_eq!(predicted.confusion_matrix(&actual).unwrap(), expected);
+    }
+
+    #[test]
+    fn confusion_matrix_accepts_strided_targets() {
+        let data = array![[true, false], [false, true], [true, true]];
+        let cm = data.column(0).confusion_matrix(data.column(1)).unwrap();
+        assert_eq!(cm.matrix, array![[1., 1.], [1., 0.]]);
+    }
+
+    #[test]
+    fn one_vs_one_pairs_distinct_classes_once() {
+        let predicted = array![0, 0, 1, 2, 2];
+        let actual = array![0, 1, 1, 0, 2];
+        let pairs = predicted
+            .confusion_matrix(actual)
+            .unwrap()
+            .split_one_vs_one();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0].matrix, array![[1., 1.], [0., 1.]]);
+        assert_eq!(pairs[1].matrix, array![[1., 0.], [1., 1.]]);
+        assert_eq!(pairs[2].matrix, array![[1., 0.], [0., 1.]]);
+        for labels in [array![], array![true]] {
+            assert!(labels
+                .confusion_matrix(&labels)
+                .unwrap()
+                .split_one_vs_one()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn roc_keeps_distinct_small_scores() {
+        let predicted = array![0., 1e-12].mapv(Pr::new);
+        let roc = predicted.roc(&[false, true]).unwrap();
+        assert_eq!(roc.get_thresholds(), vec![0., 1e-12]);
+        assert_eq!(roc.area_under_curve(), 1.0);
+    }
+
+    #[test]
+    fn roc_requires_both_classes() {
+        for labels in [&[][..], &[true, true], &[false, false]] {
+            let scores = vec![Pr::even(); labels.len()];
+            assert!(matches!(
+                scores.as_slice().roc(labels),
+                Err(Error::NotEnoughSamples)
+            ));
+        }
+    }
+
+    #[test]
+    fn binary_metrics_require_matching_lengths() {
+        let predicted = array![0.1, 0.6, 0.9].mapv(Pr::new);
+        let actual = &[false, true][..];
+        assert!(matches!(
+            predicted.roc(actual),
+            Err(Error::MismatchedShapes(3, 2))
+        ));
+        assert!(matches!(
+            predicted.log_loss(actual),
+            Err(Error::MismatchedShapes(3, 2))
+        ));
+    }
+
+    #[test]
+    fn binary_metrics_accept_strided_predictions_and_labels() {
+        let scores = array![[0.1, 0.9], [0.5, 0.1], [0.8, 0.2]].mapv(Pr::new);
+        let labels = array![[true, false], [false, true], [false, true]];
+        let records = Array2::<f32>::zeros((3, 1));
+        let predicted = DatasetBase::new(records.view(), scores.column(0));
+        let actual = DatasetBase::new(records.view(), labels.column(1));
+        let contiguous = scores.column(0).to_owned();
+        let y = labels.column(1).to_vec();
+        let roc = contiguous.roc(&y).unwrap();
+        assert_eq!(scores.column(0).roc(&y).unwrap(), roc);
+        assert_eq!(predicted.roc(&actual).unwrap(), roc);
+        assert_abs_diff_eq!(
+            predicted.log_loss(&actual).unwrap(),
+            contiguous.log_loss(&y).unwrap()
+        );
     }
 }
