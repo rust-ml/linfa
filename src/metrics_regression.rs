@@ -49,8 +49,8 @@ pub trait SingleTargetRegression<F: Float, T: AsSingleTargets<Elem = F>>:
     /// Mean squared log error between two continuous variables
     fn mean_squared_log_error(&self, compare_to: &T) -> Result<F> {
         self.as_single_targets()
-            .mapv(|x| (F::one() + x).ln())
-            .mean_squared_error(&compare_to.as_single_targets().mapv(|x| (F::one() + x).ln()))
+            .mapv(|x| x.ln_1p())
+            .mean_squared_error(&compare_to.as_single_targets().mapv(|x| x.ln_1p()))
     }
 
     /// Median absolute error between two continuous variables
@@ -63,7 +63,15 @@ pub trait SingleTargetRegression<F: Float, T: AsSingleTargets<Elem = F>>:
         abs_error.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mid = abs_error.len() / 2;
         if abs_error.len().is_multiple_of(2) {
-            Ok((abs_error[mid - 1] + abs_error[mid]) / F::cast(2.0))
+            let (a, b) = (abs_error[mid - 1], abs_error[mid]);
+            let sum = a + b;
+            let two = F::cast(2.0);
+            // Only halve first if the sum overflows, to preserve subnormal errors.
+            if sum.is_infinite() {
+                Ok(a / two + b / two)
+            } else {
+                Ok(sum / two)
+            }
         } else {
             Ok(abs_error[mid])
         }
@@ -92,12 +100,16 @@ pub trait SingleTargetRegression<F: Float, T: AsSingleTargets<Elem = F>>:
         let sum: F = Zip::from(&y)
             .and(&y_hat)
             .fold(F::cast(0.0), |acc, &yi, &yhi| {
-                let num = (yhi - yi).abs();
                 let den = yi.abs() + yhi.abs();
-                if den <= F::epsilon() {
+                if den.is_zero() {
                     acc
+                } else if den.is_infinite() {
+                    // The ratio is unchanged if we halve both values before adding.
+                    let a = yi / F::cast(2.0);
+                    let b = yhi / F::cast(2.0);
+                    acc + (b - a).abs() / (a.abs() + b.abs())
                 } else {
-                    acc + (num / den)
+                    acc + (yhi - yi).abs() / den
                 }
             });
         Ok((F::cast(200.0) / F::cast(y.len())) * sum)
@@ -492,5 +504,36 @@ mod tests {
         let err = a.symmetric_mean_absolute_percentage_error(&b).unwrap();
         let expected = array![4.964612684, 3.092671067];
         assert_abs_diff_eq!(err, expected, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn mean_squared_log_error_preserves_small_values() {
+        // Adding either value to one first would round it away.
+        let tiny = 1e-10_f32;
+        let error = array![tiny].mean_squared_log_error(&array![0.0]).unwrap();
+        assert_abs_diff_eq!(error / (tiny * tiny), 1.0, epsilon = 1e-6);
+        let tiny = 1e-20_f64;
+        let error = array![tiny].mean_squared_log_error(&array![0.0]).unwrap();
+        assert_abs_diff_eq!(error / (tiny * tiny), 1.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn symmetric_percentage_error_is_scale_invariant() {
+        for scale in [1e-30_f32, 1.0, f32::MAX] {
+            let a = array![0.0, scale, scale, scale];
+            let b = array![0.0, 0.0, -scale, scale / 2.0];
+            // The four contributions are 0, 1, 1 and 1/3.
+            let error = a.symmetric_mean_absolute_percentage_error(&b).unwrap();
+            assert_abs_diff_eq!(error, 350.0 / 3.0, epsilon = 1e-5);
+        }
+    }
+
+    #[test]
+    fn median_absolute_error_avoids_overflow_in_even_samples() {
+        let high = f64::MAX;
+        let errors = array![[high, 1.], [high / 2., 3.]];
+        let zeros = Array2::zeros(errors.dim());
+        let medians = errors.median_absolute_error(&zeros).unwrap();
+        assert_eq!(medians, array![high * 0.75, 2.]);
     }
 }
