@@ -145,20 +145,21 @@ impl TfIdfVectorizer {
         x: &ArrayBase<D, Ix1>,
     ) -> Result<FittedTfIdfVectorizer> {
         let fitted_vectorizer = self.count_vectorizer.fit(x)?;
-        Ok(FittedTfIdfVectorizer {
-            fitted_vectorizer,
-            method: self.method.clone(),
-        })
+        Ok(self.with_learned_idf(fitted_vectorizer, x.len()))
     }
 
     /// Produces a [FittedTfIdfVectorizer] with the input vocabulary.
     /// All struct attributes are ignored in the fitting but will be used by the [FittedTfIdfVectorizer]
     /// to transform any text to be examined. As such this will return an error in the same cases as the `fit` method.
+    ///
+    /// There are no documents to learn the inverse document frequencies from, so they are computed from the documents
+    /// passed to each `transform` call instead.
     pub fn fit_vocabulary<T: ToString>(&self, words: &[T]) -> Result<FittedTfIdfVectorizer> {
         let fitted_vectorizer = self.count_vectorizer.fit_vocabulary(words)?;
         Ok(FittedTfIdfVectorizer {
             fitted_vectorizer,
             method: self.method.clone(),
+            idf: None,
         })
     }
 
@@ -169,10 +170,23 @@ impl TfIdfVectorizer {
         trap: DecoderTrap,
     ) -> Result<FittedTfIdfVectorizer> {
         let fitted_vectorizer = self.count_vectorizer.fit_files(input, encoding, trap)?;
-        Ok(FittedTfIdfVectorizer {
+        Ok(self.with_learned_idf(fitted_vectorizer, input.len()))
+    }
+
+    /// Computes the inverse document frequencies from the `n` documents that `fitted_vectorizer` was fitted on.
+    fn with_learned_idf(
+        &self,
+        fitted_vectorizer: CountVectorizer,
+        n: usize,
+    ) -> FittedTfIdfVectorizer {
+        let idf = fitted_vectorizer
+            .document_frequencies()
+            .mapv(|df| self.method.compute_idf(n, df));
+        FittedTfIdfVectorizer {
             fitted_vectorizer,
             method: self.method.clone(),
-        })
+            idf: Some(idf),
+        }
     }
 }
 
@@ -188,6 +202,10 @@ impl TfIdfVectorizer {
 pub struct FittedTfIdfVectorizer {
     fitted_vectorizer: CountVectorizer,
     method: TfIdfMethod,
+    /// Inverse document frequency of each vocabulary entry in the documents used for fitting.
+    /// `None` if the vocabulary was given instead of learned.
+    #[cfg_attr(feature = "serde", serde(default))]
+    idf: Option<Array1<f64>>,
 }
 
 impl FittedTfIdfVectorizer {
@@ -212,7 +230,8 @@ impl FittedTfIdfVectorizer {
     }
 
     /// Given a sequence of `n` documents, produces an array of size `(n, vocabulary_entries)` where column `j` of row `i`
-    /// is the number of occurrences of vocabulary entry `j` in the text of index `i`, scaled by the inverse document frequency.
+    /// is the number of occurrences of vocabulary entry `j` in the text of index `i`, scaled by the inverse document frequency
+    /// learned from the documents used for fitting.
     ///  Vocabulary entry `j` is the string at the `j`-th position in the vocabulary.
     pub fn transform<T: ToString, D: Data<Elem = T>>(
         &self,
@@ -238,8 +257,9 @@ impl FittedTfIdfVectorizer {
 
     fn apply_tf_idf(&self, term_freqs: CsMat<usize>, doc_freqs: Array1<usize>) -> CsMat<f64> {
         let mut term_freqs: CsMat<f64> = term_freqs.map(|x| *x as f64);
-        let inv_doc_freqs =
-            doc_freqs.mapv(|doc_freq| self.method.compute_idf(term_freqs.rows(), doc_freq));
+        let inv_doc_freqs = self.idf.clone().unwrap_or_else(|| {
+            doc_freqs.mapv(|doc_freq| self.method.compute_idf(term_freqs.rows(), doc_freq))
+        });
         for mut row_vec in term_freqs.outer_iterator_mut() {
             for (col_i, val) in row_vec.iter_mut() {
                 *val *= inv_doc_freqs[col_i];
@@ -304,6 +324,49 @@ mod tests {
             ("avoid", array![0.0, 0.0, 0.0, 0.0, 2.098]),
             ("singletons", array![0.0, 0.0, 0.0, 0.0, 2.098]),
             ("maybe", array![0.0, 0.0, 0.0, 2.098, 0.0])
+        );
+    }
+
+    #[test]
+    fn test_tf_idf_uses_the_idf_of_the_fitted_documents() {
+        let texts = array!["cat dog", "cat bird", "cat fish", "cat fish"];
+        let new_texts = array!["cat dog fish fish", "bird"];
+        let vectorizer = TfIdfVectorizer::default().fit(&texts).unwrap();
+        let vocabulary = vectorizer.vocabulary();
+
+        // Values from scikit-learn's `TfidfVectorizer(norm=None)`
+        let transformed = vectorizer.transform(&new_texts).unwrap().to_dense();
+        assert_tf_idfs_for_word!(
+            vocabulary,
+            transformed,
+            ("cat", array![1.0, 0.0]),
+            ("dog", array![1.916, 0.0]),
+            ("fish", array![3.022, 0.0]),
+            ("bird", array![0.0, 1.916])
+        );
+
+        // The other documents in the batch don't change the result
+        for (text, row) in new_texts.iter().zip(transformed.rows()) {
+            let alone = vectorizer.transform(&array![*text]).unwrap().to_dense();
+            assert_abs_diff_eq!(alone.row(0), row);
+        }
+    }
+
+    #[test]
+    fn test_tf_idf_with_given_vocabulary() {
+        let vectorizer = TfIdfVectorizer::default()
+            .fit_vocabulary(&["cat", "dog"])
+            .unwrap();
+        let vocabulary = vectorizer.vocabulary();
+        let transformed = vectorizer
+            .transform(&array!["cat dog", "cat bird"])
+            .unwrap()
+            .to_dense();
+        assert_tf_idfs_for_word!(
+            vocabulary,
+            transformed,
+            ("cat", array![1.0, 1.0]),
+            ("dog", array![1.405, 0.0])
         );
     }
 
