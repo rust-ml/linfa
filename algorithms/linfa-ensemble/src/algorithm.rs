@@ -8,7 +8,7 @@ use linfa::{
 use linfa_trees::DecisionTree;
 use ndarray::{Array2, Axis, Zip};
 use rand::Rng;
-use std::{cmp::Eq, collections::HashMap, hash::Hash};
+use std::{cmp::Eq, hash::Hash};
 
 #[cfg(feature = "serde")]
 use serde_crate::{Deserialize, Serialize};
@@ -36,7 +36,8 @@ pub type RandomForest<F, L> = EnsembleLearner<DecisionTree<F, L>>;
 ///
 /// ## Prediction Algorithm
 ///
-/// The prediction result is the result of majority voting across the fitted learners.
+/// The prediction result is the result of majority voting across the fitted learners. If there is a
+/// tie, the result is the label that was voted for first, in the order of the learners.
 ///
 /// ## Example
 ///
@@ -117,23 +118,36 @@ where
             .collect::<Vec<_>>();
         let predictions = self.generate_predictions(&sub_datas);
 
-        // prediction map has same shape as y_array, but the elements are maps
-        let mut prediction_maps = y_array.map(|_| HashMap::new());
+        // The votes have the same shape as y_array, but the elements are lists of labels with their
+        // number of votes, in the order in which the models voted for them. The iteration order of a
+        // `HashMap` is random, so it would pick a random label when there is a tie.
+        let mut votes = y_array.map(|_| Vec::new());
 
         for prediction in predictions {
             let p_arr = prediction.as_targets();
             assert_eq!(p_arr.shape(), y_array.shape());
-            // Insert each prediction value into the corresponding map
-            Zip::from(&mut prediction_maps)
-                .and(&p_arr)
-                .for_each(|map, val| *map.entry(*val).or_insert(0) += 1);
+            // Add each prediction value to the corresponding votes
+            Zip::from(&mut votes).and(&p_arr).for_each(|votes, val| {
+                match votes.iter_mut().find(|(label, _)| label == val) {
+                    Some((_, count)) => *count += 1,
+                    None => votes.push((*val, 1)),
+                }
+            });
         }
 
-        // For each prediction, pick the result with the highest number of votes
-        let agg_preds = prediction_maps.map(|map| map.iter().max_by_key(|(_, v)| **v).unwrap().0);
+        // For each prediction, pick the result with the highest number of votes, and the one voted
+        // for first if there is a tie (`max_by_key` returns the last maximum)
+        let agg_preds = votes.map(|votes| {
+            votes
+                .iter()
+                .rev()
+                .max_by_key(|(_, count)| *count)
+                .unwrap()
+                .0
+        });
         let mut y_array = y.as_targets_mut();
         for (y, pred) in y_array.iter_mut().zip(agg_preds.iter()) {
-            *y = **pred
+            *y = *pred
         }
     }
 
