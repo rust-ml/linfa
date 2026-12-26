@@ -17,6 +17,8 @@
 pub mod inner;
 mod sparse;
 
+use std::any::TypeId;
+
 pub use inner::{Inner, KernelInner};
 use linfa_nn::CommonNearestNeighbour;
 use linfa_nn::NearestNeighbour;
@@ -271,7 +273,7 @@ pub enum KernelMethod<F> {
 impl<F: Float> KernelMethod<F> {
     pub fn distance(&self, a: ArrayView1<F>, b: ArrayView1<F>) -> F {
         match *self {
-            KernelMethod::Gaussian(eps) => gaussian_exponent(a, b, eps).exp(),
+            KernelMethod::Gaussian(eps) => gaussian_exp_scalar(gaussian_exponent(a, b, eps)),
             KernelMethod::Linear => a.dot(&b),
             KernelMethod::Polynomial(c, d) => (a.dot(&b) + c).powf(d),
         }
@@ -468,6 +470,21 @@ impl<
     }
 }
 
+/// Precomputed `-1.0 / eps` when multiplying by it is safe from spurious overflow or underflow.
+///
+/// Falls back to `None` (direct `-distance / eps`) for subnormal `eps`, `eps == 0`, `NaN`, or
+/// huge finite `eps` whose reciprocal underflows to zero. Shared by `gaussian_exponent` and
+/// `dense_gaussian` so both paths stay bit-identical for every `eps`.
+#[inline]
+fn inv_neg_eps_if_usable<F: Float>(eps: F) -> Option<F> {
+    let inv = -F::one() / eps;
+    if inv.is_finite() && (inv != F::zero() || eps.is_infinite()) {
+        Some(inv)
+    } else {
+        None
+    }
+}
+
 /// The exponent of the Gaussian kernel, `-‖a - b‖² / eps`.
 #[inline]
 fn gaussian_exponent<F: Float>(a: ArrayView1<F>, b: ArrayView1<F>, eps: F) -> F {
@@ -487,7 +504,279 @@ fn gaussian_exponent<F: Float>(a: ArrayView1<F>, b: ArrayView1<F>, eps: F) -> F 
             .sum::<F>(),
     };
 
-    -distance / eps
+    match inv_neg_eps_if_usable(eps) {
+        Some(inv) => distance * inv,
+        None => -distance / eps,
+    }
+}
+
+// ============================================================================
+// Cody-Waite + degree-13 Estrin FMA binary64 `exp` (scalar and AVX2+FMA batch)
+// ============================================================================
+//
+// Range reduction:
+//   x = q * ln(2) + r,  with q = round_to_nearest_even(x / ln(2)) and |r| <= ln(2)/2.
+//
+// Constants:
+//   - EXP64_INV_LN2 = fl(1 / ln(2)) = 0x3ff7_1547_652b_82fe
+//   - EXP64_MAGIC   = 1.5 * 2^52    = 0x4338_0000_0000_0000
+//       Adding MAGIC to x * INV_LN2 rounds to nearest-even integer q for |q| < 2^51 and places
+//       q in the low bits of the IEEE-754 significand (two's-complement offset from MAGIC_I64).
+//   - Two-part Cody-Waite split of -ln(2) (~90 bits combined):
+//       EXP64_NEG_LN2_HI = 0xbfe6_2e42_fefa_0000 (top 37 bits, 16 trailing zeros so q * HI is
+//       exact for all |q| <= 1075),
+//       EXP64_NEG_LN2_LO = 0xbd7c_f79a_bc9e_3b3a = fl(-ln(2) - EXP64_NEG_LN2_HI).
+//   - Degree-13 Taylor polynomial for exp(r) - 1 = r + r^2 * sum_{k=0}^{11} (r^k / (k + 2)!),
+//     evaluated in Estrin FMA form. On |r| <= ln(2)/2 ≈ 0.346574, the truncation remainder is
+//     |r|^14 / 14! <= 3.8e-18 < 0.04 ULP of 1.0. Total error is <= 1 ULP across all finite f64
+//     inputs and monotonic.
+//   - Domain thresholds:
+//       EXP64_LO = -746.0 (exp(-746) ≈ 1.13e-324 < 0.5 * f64::MIN_SUBNORMAL -> exact 0.0)
+//       EXP64_HI = 0x4086_2e42_fefa_39f0 (709.782712893384, overflow threshold -> +inf)
+//       EXP64_FAST_LIM_BITS = 0x4085_e000_0000_0000 (700.0; guarantees |q| <= 1010 < 1022 so
+//       2^q fits in a single normal f64 power of two, matching split-scale bit-for-bit).
+
+const EXP64_INV_LN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+const EXP64_MAGIC: f64 = 6_755_399_441_055_744.0_f64; // 1.5 * 2^52
+const EXP64_MAGIC_I64: i64 = 0x4338_0000_0000_0000_i64;
+const EXP64_NEG_LN2_HI: f64 = f64::from_bits(0xbfe6_2e42_fefa_0000);
+const EXP64_NEG_LN2_LO: f64 = f64::from_bits(0xbd7c_f79a_bc9e_3b3a);
+const EXP64_LO: f64 = -746.0_f64;
+const EXP64_HI: f64 = f64::from_bits(0x4086_2e42_fefa_39f0);
+
+const EXP64_C0: f64 = f64::from_bits(0x3fe0_0000_0000_0000); // 1 / 2!
+const EXP64_C1: f64 = f64::from_bits(0x3fc5_5555_5555_5555); // 1 / 3!
+const EXP64_C2: f64 = f64::from_bits(0x3fa5_5555_5555_5555); // 1 / 4!
+const EXP64_C3: f64 = f64::from_bits(0x3f81_1111_1111_1111); // 1 / 5!
+const EXP64_C4: f64 = f64::from_bits(0x3f56_c16c_16c1_6c17); // 1 / 6!
+const EXP64_C5: f64 = f64::from_bits(0x3f2a_01a0_1a01_a01a); // 1 / 7!
+const EXP64_C6: f64 = f64::from_bits(0x3efa_01a0_1a01_a01a); // 1 / 8!
+const EXP64_C7: f64 = f64::from_bits(0x3ec7_1de3_a556_c734); // 1 / 9!
+const EXP64_C8: f64 = f64::from_bits(0x3e92_7e4f_b778_9f5c); // 1 / 10!
+const EXP64_C9: f64 = f64::from_bits(0x3e5a_e645_67f5_44e4); // 1 / 11!
+const EXP64_C10: f64 = f64::from_bits(0x3e21_eed8_eff8_d898); // 1 / 12!
+const EXP64_C11: f64 = f64::from_bits(0x3de6_1246_13a8_6d09); // 1 / 13!
+
+const EXP64_FAST_LIM_BITS: u64 = 0x4085_e000_0000_0000; // 700.0_f64
+
+#[inline(always)]
+fn exp_f64_poly_eval(r: f64) -> f64 {
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let p0 = r.mul_add(EXP64_C1, EXP64_C0);
+    let p1 = r.mul_add(EXP64_C3, EXP64_C2);
+    let p2 = r.mul_add(EXP64_C5, EXP64_C4);
+    let p3 = r.mul_add(EXP64_C7, EXP64_C6);
+    let p4 = r.mul_add(EXP64_C9, EXP64_C8);
+    let p5 = r.mul_add(EXP64_C11, EXP64_C10);
+    let q0 = r2.mul_add(p1, p0);
+    let q1 = r2.mul_add(p3, p2);
+    let q2 = r2.mul_add(p5, p4);
+    let lo = r4.mul_add(q1, q0);
+    let p = r8.mul_add(q2, lo);
+    1.0 + r2.mul_add(p, r)
+}
+
+#[cold]
+#[inline(never)]
+fn exp_f64_scalar_slow(x: f64) -> f64 {
+    // Use `max().min()` instead of `clamp()` to avoid panic checks and keep `xc` finite on NaN
+    // (the final `if x.is_nan()` restores NaN cleanly).
+    #[allow(clippy::manual_clamp)]
+    let xc = x.max(EXP64_LO).min(EXP64_HI);
+    let qm = xc.mul_add(EXP64_INV_LN2, EXP64_MAGIC);
+    let qf = qm - EXP64_MAGIC;
+    let q = (qm.to_bits() as i64).wrapping_sub(EXP64_MAGIC_I64);
+    let r = qf.mul_add(EXP64_NEG_LN2_LO, qf.mul_add(EXP64_NEG_LN2_HI, xc));
+    let ep = exp_f64_poly_eval(r);
+    // Split 2^q into 2^e1 * 2^e2 so subnormal and near-overflow exponents stay in normal range.
+    let e1 = q >> 1;
+    let e2 = q.wrapping_sub(e1);
+    let s1 = f64::from_bits(e1.wrapping_add(1023).wrapping_shl(52) as u64);
+    let s2 = f64::from_bits(e2.wrapping_add(1023).wrapping_shl(52) as u64);
+    let z0 = (ep * s1) * s2;
+    let z1 = if x < EXP64_LO { 0.0 } else { z0 };
+    let z2 = if EXP64_HI <= x { f64::INFINITY } else { z1 };
+    if x.is_nan() {
+        x
+    } else {
+        z2
+    }
+}
+
+#[inline(always)]
+fn exp_f64_scalar_impl(x: f64) -> f64 {
+    // Fast single-scale path for |x| <= 700.0 (bit-identical to split-scale slow path).
+    if (x.to_bits() & 0x7fff_ffff_ffff_ffff) <= EXP64_FAST_LIM_BITS {
+        let qm = x.mul_add(EXP64_INV_LN2, EXP64_MAGIC);
+        let qf = qm - EXP64_MAGIC;
+        let r = qf.mul_add(EXP64_NEG_LN2_LO, qf.mul_add(EXP64_NEG_LN2_HI, x));
+        let ep = exp_f64_poly_eval(r);
+        let s = f64::from_bits(
+            qm.to_bits()
+                .wrapping_shl(52)
+                .wrapping_add(0x3ff0_0000_0000_0000),
+        );
+        return ep * s;
+    }
+    exp_f64_scalar_slow(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn exp_f64_scalar_fma(x: f64) -> f64 {
+    exp_f64_scalar_impl(x)
+}
+
+#[inline]
+fn exp_f64_scalar(x: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: FMA availability was just checked at runtime.
+            return unsafe { exp_f64_scalar_fma(x) };
+        }
+    }
+    exp_f64_scalar_impl(x)
+}
+
+#[inline]
+fn gaussian_exp_scalar<F: Float>(x: F) -> F {
+    if TypeId::of::<F>() == TypeId::of::<f64>() {
+        let v = x.to_f64().unwrap();
+        F::cast(exp_f64_scalar(v))
+    } else {
+        x.exp()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_f64_core_avx2(x: std::arch::x86_64::__m256d) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+
+    let magic = _mm256_set1_pd(EXP64_MAGIC);
+    let qm = _mm256_fmadd_pd(x, _mm256_set1_pd(EXP64_INV_LN2), magic);
+    let qf = _mm256_sub_pd(qm, magic);
+    let r = _mm256_fmadd_pd(
+        qf,
+        _mm256_set1_pd(EXP64_NEG_LN2_LO),
+        _mm256_fmadd_pd(qf, _mm256_set1_pd(EXP64_NEG_LN2_HI), x),
+    );
+    let r2 = _mm256_mul_pd(r, r);
+    let r4 = _mm256_mul_pd(r2, r2);
+    let r8 = _mm256_mul_pd(r4, r4);
+    let p0 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP64_C1), _mm256_set1_pd(EXP64_C0));
+    let p1 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP64_C3), _mm256_set1_pd(EXP64_C2));
+    let p2 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP64_C5), _mm256_set1_pd(EXP64_C4));
+    let p3 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP64_C7), _mm256_set1_pd(EXP64_C6));
+    let p4 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP64_C9), _mm256_set1_pd(EXP64_C8));
+    let p5 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP64_C11), _mm256_set1_pd(EXP64_C10));
+    let q0 = _mm256_fmadd_pd(r2, p1, p0);
+    let q1 = _mm256_fmadd_pd(r2, p3, p2);
+    let q2 = _mm256_fmadd_pd(r2, p5, p4);
+    let lo = _mm256_fmadd_pd(r4, q1, q0);
+    let p = _mm256_fmadd_pd(r8, q2, lo);
+    let ep = _mm256_add_pd(_mm256_set1_pd(1.0), _mm256_fmadd_pd(r2, p, r));
+    // For |x| <= 700, |q| <= 1010 < 1022, so the low 12 bits of `qm` hold `q` in two's
+    // complement and `(qm_bits << 52) + (1023 << 52)` yields exact IEEE-754 `2^q`.
+    let bias = _mm256_set1_epi64x(0x3ff0_0000_0000_0000_u64 as i64);
+    let s = _mm256_castsi256_pd(_mm256_add_epi64(
+        _mm256_slli_epi64(_mm256_castpd_si256(qm), 52),
+        bias,
+    ));
+    _mm256_mul_pd(ep, s)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_f64_rbf_row_avx2(row: &mut [f64], inv_neg_eps: f64) {
+    use std::arch::x86_64::*;
+
+    let s_v = _mm256_set1_pd(inv_neg_eps);
+    let abs_mask = _mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let lim = _mm256_set1_epi64x(0x4085_e000_0000_0000_u64 as i64); // 700.0_f64
+
+    let (chunks8, rem8) = row.as_chunks_mut::<8>();
+    for chunk in chunks8 {
+        let ptr = chunk.as_mut_ptr();
+        let x0 = _mm256_mul_pd(_mm256_loadu_pd(ptr), s_v);
+        let x1 = _mm256_mul_pd(_mm256_loadu_pd(ptr.add(4)), s_v);
+        let m0 = _mm256_and_si256(_mm256_castpd_si256(x0), abs_mask);
+        let m1 = _mm256_and_si256(_mm256_castpd_si256(x1), abs_mask);
+        let gt = _mm256_or_si256(_mm256_cmpgt_epi64(m0, lim), _mm256_cmpgt_epi64(m1, lim));
+        if _mm256_testz_si256(gt, gt) != 0 {
+            _mm256_storeu_pd(ptr, exp_f64_core_avx2(x0));
+            _mm256_storeu_pd(ptr.add(4), exp_f64_core_avx2(x1));
+        } else {
+            for v in chunk.iter_mut() {
+                *v = exp_f64_scalar_fma(*v * inv_neg_eps);
+            }
+        }
+    }
+
+    let (chunks4, rem4) = rem8.as_chunks_mut::<4>();
+    for chunk in chunks4 {
+        let ptr = chunk.as_mut_ptr();
+        let x0 = _mm256_mul_pd(_mm256_loadu_pd(ptr), s_v);
+        let m0 = _mm256_and_si256(_mm256_castpd_si256(x0), abs_mask);
+        let gt = _mm256_cmpgt_epi64(m0, lim);
+        if _mm256_testz_si256(gt, gt) != 0 {
+            _mm256_storeu_pd(ptr, exp_f64_core_avx2(x0));
+        } else {
+            for v in chunk.iter_mut() {
+                *v = exp_f64_scalar_fma(*v * inv_neg_eps);
+            }
+        }
+    }
+
+    for v in rem4 {
+        *v = exp_f64_scalar_fma(*v * inv_neg_eps);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn accum_sq_diff_f64_avx2(row: &mut [f64], feat: &[f64], x_i: f64) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(row.len(), feat.len());
+    let xi = _mm256_set1_pd(x_i);
+    let (r8, r_rem8) = row.as_chunks_mut::<8>();
+    let (f8, f_rem8) = feat.as_chunks::<8>();
+    for (rc, fc) in r8.iter_mut().zip(f8) {
+        let rp = rc.as_mut_ptr();
+        let fp = fc.as_ptr();
+        let d0 = _mm256_sub_pd(_mm256_loadu_pd(fp), xi);
+        let d1 = _mm256_sub_pd(_mm256_loadu_pd(fp.add(4)), xi);
+        // Separate mul + add (no FMA) to stay bit-identical with `gaussian_exponent`.
+        let s0 = _mm256_add_pd(_mm256_loadu_pd(rp), _mm256_mul_pd(d0, d0));
+        let s1 = _mm256_add_pd(_mm256_loadu_pd(rp.add(4)), _mm256_mul_pd(d1, d1));
+        _mm256_storeu_pd(rp, s0);
+        _mm256_storeu_pd(rp.add(4), s1);
+    }
+    let (r4, r_rem4) = r_rem8.as_chunks_mut::<4>();
+    let (f4, f_rem4) = f_rem8.as_chunks::<4>();
+    for (rc, fc) in r4.iter_mut().zip(f4) {
+        let rp = rc.as_mut_ptr();
+        let fp = fc.as_ptr();
+        let d0 = _mm256_sub_pd(_mm256_loadu_pd(fp), xi);
+        let s0 = _mm256_add_pd(_mm256_loadu_pd(rp), _mm256_mul_pd(d0, d0));
+        _mm256_storeu_pd(rp, s0);
+    }
+    for (sum, &xj) in r_rem4.iter_mut().zip(f_rem4) {
+        let diff = xj - x_i;
+        *sum += diff * diff;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_f64_div_row_avx2(row: &mut [f64], eps: f64) {
+    for v in row.iter_mut() {
+        *v = exp_f64_scalar_fma(-*v / eps);
+    }
 }
 
 fn dense_from_fn<F: Float, D: Data<Elem = F>>(
@@ -518,7 +807,8 @@ fn dense_from_fn<F: Float, D: Data<Elem = F>>(
     similarity
 }
 
-/// Dense Gaussian kernel matrix, built row by row with the distances vectorised across points.
+/// Dense Gaussian kernel matrix, built upper-triangle row by row with the distances vectorised
+/// across points, then mirrored into the lower triangle.
 ///
 /// Bit-identical to calling [`KernelMethod::distance`] for every pair.
 fn dense_gaussian<F: Float, D: Data<Elem = F>>(dataset: &ArrayBase<D, Ix2>, eps: F) -> Array2<F> {
@@ -526,24 +816,109 @@ fn dense_gaussian<F: Float, D: Data<Elem = F>>(dataset: &ArrayBase<D, Ix2>, eps:
     // The dataset feature by feature: row `k` holds feature `k` of every point, contiguously.
     let features = dataset.t().as_standard_layout().into_owned();
     let mut similarity = Array2::<F>::zeros((n_observations, n_observations));
+    let inv_neg_eps = inv_neg_eps_if_usable(eps);
+    let is_f64 = TypeId::of::<F>() == TypeId::of::<f64>();
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2_fma =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
 
-    for (i, mut row) in similarity.rows_mut().into_iter().enumerate() {
-        // The rows of a new standard-layout matrix are contiguous.
-        let row = row.as_slice_mut().unwrap();
+    // The rows of a new standard-layout matrix are contiguous.
+    let sim = similarity.as_slice_mut().unwrap();
 
-        // Row `i` of the squared distances, one feature at a time across all points, which
-        // vectorises across points. Each distance is still summed feature by feature in order,
-        // as `gaussian_exponent` does, so the result is the same.
-        for (feature, &x_i) in features.rows().into_iter().zip(dataset.row(i)) {
-            let feature = feature.as_slice().unwrap();
-            for (sum, &x_j) in row.iter_mut().zip(feature) {
-                let diff = x_j - x_i;
-                *sum += diff * diff;
+    for i in 0..n_observations {
+        // Squared Euclidean distance is symmetric (`(x_j - x_i)^2 == (x_i - x_j)^2` bit-for-bit),
+        // so only the upper triangle `j >= i` needs to be evaluated.
+        let row_upper = &mut sim[i * n_observations + i..(i + 1) * n_observations];
+
+        // Upper triangle of row `i` of squared distances, one feature at a time across points,
+        // which vectorises across points while preserving exact feature-order summation.
+        if is_f64 {
+            // SAFETY: `TypeId::of::<F>() == TypeId::of::<f64>()` was verified above.
+            let row_f64 = unsafe {
+                std::slice::from_raw_parts_mut(
+                    row_upper.as_mut_ptr().cast::<f64>(),
+                    row_upper.len(),
+                )
+            };
+            for (feature, &x_i) in features.rows().into_iter().zip(dataset.row(i)) {
+                let feat_upper = &feature.as_slice().unwrap()[i..];
+                // SAFETY: `TypeId::of::<F>() == TypeId::of::<f64>()` was verified above.
+                let feat_f64 = unsafe {
+                    std::slice::from_raw_parts(feat_upper.as_ptr().cast::<f64>(), feat_upper.len())
+                };
+                let xi_f64 = x_i.to_f64().unwrap();
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2_fma {
+                    // SAFETY: AVX2 availability was checked above.
+                    unsafe { accum_sq_diff_f64_avx2(row_f64, feat_f64, xi_f64) };
+                    continue;
+                }
+                for (sum, &x_j) in row_f64.iter_mut().zip(feat_f64) {
+                    let diff = x_j - xi_f64;
+                    *sum += diff * diff;
+                }
+            }
+            match inv_neg_eps {
+                Some(inv) => {
+                    let inv_f64 = inv.to_f64().unwrap();
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2_fma {
+                        // SAFETY: AVX2 and FMA availability was checked above.
+                        unsafe { exp_f64_rbf_row_avx2(row_f64, inv_f64) };
+                        continue;
+                    }
+                    for v in row_f64.iter_mut() {
+                        *v = exp_f64_scalar_impl(*v * inv_f64);
+                    }
+                }
+                None => {
+                    let eps_f64 = eps.to_f64().unwrap();
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2_fma {
+                        // SAFETY: AVX2 and FMA availability was checked above.
+                        unsafe { exp_f64_div_row_avx2(row_f64, eps_f64) };
+                        continue;
+                    }
+                    for v in row_f64.iter_mut() {
+                        *v = exp_f64_scalar_impl(-*v / eps_f64);
+                    }
+                }
+            }
+        } else {
+            for (feature, &x_i) in features.rows().into_iter().zip(dataset.row(i)) {
+                let feat_upper = &feature.as_slice().unwrap()[i..];
+                for (sum, &x_j) in row_upper.iter_mut().zip(feat_upper) {
+                    let diff = x_j - x_i;
+                    *sum += diff * diff;
+                }
+            }
+            match inv_neg_eps {
+                Some(inv) => {
+                    for v in row_upper.iter_mut() {
+                        *v = (*v * inv).exp();
+                    }
+                }
+                None => {
+                    for v in row_upper.iter_mut() {
+                        *v = (-*v / eps).exp();
+                    }
+                }
             }
         }
+    }
 
-        for v in row.iter_mut() {
-            *v = (-*v / eps).exp();
+    // Mirror the upper triangle into the lower triangle in L1-friendly tiles.
+    const TILE: usize = 32;
+    for bi in (0..n_observations).step_by(TILE) {
+        let i_end = (bi + TILE).min(n_observations);
+        for bj in (bi..n_observations).step_by(TILE) {
+            let j_end = (bj + TILE).min(n_observations);
+            for i in bi..i_end {
+                let j_start = bj.max(i + 1);
+                for j in j_start..j_end {
+                    sim[j * n_observations + i] = sim[i * n_observations + j];
+                }
+            }
         }
     }
 
@@ -1161,5 +1536,232 @@ mod tests {
     /// Determines if two values are equal within an absolute difference of f64::EPSILON
     fn values_almost_equal(v1: &f64, v2: &f64) -> bool {
         (v1 - v2).abs() <= f64::EPSILON
+    }
+
+    fn ulp_distance_f64(a: f64, b: f64) -> u64 {
+        if a.is_nan() && b.is_nan() {
+            return 0;
+        }
+        if a == 0.0 && b == 0.0 {
+            return 0;
+        }
+        if a.is_sign_positive() != b.is_sign_positive() || a.is_nan() || b.is_nan() {
+            return u64::MAX;
+        }
+        a.to_bits().abs_diff(b.to_bits())
+    }
+
+    #[test]
+    fn exp_f64_accuracy_monotonicity_and_edges() {
+        // Exact special values and domain boundaries.
+        assert_eq!(exp_f64_scalar(0.0).to_bits(), 1.0_f64.to_bits());
+        assert_eq!(exp_f64_scalar(-0.0).to_bits(), 1.0_f64.to_bits());
+        assert_eq!(
+            exp_f64_scalar(f64::NEG_INFINITY).to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(exp_f64_scalar(-746.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(exp_f64_scalar(-1000.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(exp_f64_scalar(f64::INFINITY), f64::INFINITY);
+        assert!(exp_f64_scalar(f64::from_bits(0x4086_2e42_fefa_39ef)).is_finite());
+        assert_eq!(exp_f64_scalar(EXP64_HI), f64::INFINITY);
+        assert_eq!(exp_f64_scalar(800.0), f64::INFINITY);
+        assert!(exp_f64_scalar(f64::NAN).is_nan());
+
+        // Dense grid covering subnormal outputs, normal Gaussian range, and near-overflow:
+        // verify <= 1 ULP vs std f64::exp and monotonicity.
+        let mut prev = 0.0_f64;
+        for step in -7460..=7097 {
+            let x = step as f64 * 0.1;
+            let got = exp_f64_scalar(x);
+            let std_v = x.exp();
+            assert!(
+                ulp_distance_f64(got, std_v) <= 1,
+                "exp_f64_scalar({x}) = {got:e} vs std {std_v:e} (ulp={})",
+                ulp_distance_f64(got, std_v)
+            );
+            assert!(
+                got >= prev,
+                "monotonicity violation at x={}: {:e} < {:e}",
+                x,
+                got,
+                prev
+            );
+            prev = got;
+        }
+
+        // Fine grid around Cody-Waite reduction boundaries (multiples of ln(2)/2) and fast-path
+        // cutoff |x| = 700.0.
+        let ln2 = std::f64::consts::LN_2;
+        for k in -1075..=1023 {
+            for &delta in &[-1e-7, -1e-12, 0.0, 1e-12, 1e-7] {
+                let x = k as f64 * ln2 + delta;
+                let got = exp_f64_scalar(x);
+                let std_v = x.exp();
+                assert!(
+                    ulp_distance_f64(got, std_v) <= 1,
+                    "boundary exp_f64_scalar({x}) ulp={}",
+                    ulp_distance_f64(got, std_v)
+                );
+            }
+        }
+
+        // Verify scalar == AVX2+FMA bit-for-bit across all lengths (0..=33) and mixed fast/slow lanes.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            let dists: Vec<f64> = vec![
+                0.0,
+                1e-12,
+                0.25,
+                0.5,
+                1.0,
+                2.5,
+                4.0,
+                9.0,
+                16.0,
+                25.0,
+                100.0,
+                349.9,
+                350.0,
+                350.1,
+                355.0,
+                372.5,
+                373.0,
+                500.0,
+                0.1,
+                0.2,
+                0.3,
+                0.4,
+                0.6,
+                0.7,
+                0.8,
+                0.9,
+                1.1,
+                1.2,
+                1.3,
+                1.4,
+                f64::INFINITY,
+                f64::NAN,
+                700.0,
+            ];
+            for &inv_s in &[-2.0_f64, -1.0, -0.5, -3.0 / 7.0, 2.0] {
+                for len in 0..=dists.len() {
+                    let mut simd_row = dists[..len].to_vec();
+                    unsafe { exp_f64_rbf_row_avx2(&mut simd_row, inv_s) };
+                    for (idx, (&d, &got)) in dists[..len].iter().zip(&simd_row).enumerate() {
+                        let expected = exp_f64_scalar_impl(d * inv_s);
+                        if expected.is_nan() {
+                            assert!(got.is_nan(), "NaN mismatch len={} idx={}", len, idx);
+                        } else {
+                            assert_eq!(
+                                got.to_bits(),
+                                expected.to_bits(),
+                                "scalar/AVX2 mismatch len={} idx={} d={} inv_s={}",
+                                len,
+                                idx,
+                                d,
+                                inv_s
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_gaussian_edge_cases_match_distance() {
+        fn check_case<F: Float>(n: usize, d: usize, eps: F) {
+            let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ ((n as u64) << 16) ^ (d as u64);
+            let x = Array2::from_shape_simple_fn((n, d), || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                F::cast((s >> 11) as f64 / (1u64 << 53) as f64)
+            });
+            let method = KernelMethod::Gaussian(eps);
+            let k = dense_from_fn(&x, &method);
+            assert_eq!(k.shape(), &[n, n]);
+            for i in 0..n {
+                for j in 0..n {
+                    let expected = method.distance(x.row(i), x.row(j));
+                    let got = k[(i, j)];
+                    if expected.is_nan() {
+                        assert!(got.is_nan(), "NaN mismatch ({},{}) n={} d={}", i, j, n, d);
+                    } else {
+                        assert_eq!(
+                            got, expected,
+                            "mismatch ({},{}) n={} d={} eps={:?}",
+                            i, j, n, d, eps
+                        );
+                    }
+                    // Exact symmetry across tile boundaries.
+                    if got.is_nan() {
+                        assert!(k[(j, i)].is_nan());
+                    } else {
+                        assert_eq!(got, k[(j, i)]);
+                    }
+                }
+            }
+        }
+
+        // Cover 0, SIMD 4/8-lane boundaries, and 32x32 mirror tile boundaries.
+        for &n in &[0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 33, 65] {
+            check_case::<f64>(n, 3, 0.5);
+            check_case::<f32>(n, 3, 0.5);
+        }
+        // Zero features.
+        check_case::<f64>(10, 0, 0.5);
+        check_case::<f32>(10, 0, 0.5);
+
+        // Extreme eps values exercising both `Some(inv)` and `None` division fallback,
+        // as well as |x| > 700 slow-path lanes inside SIMD blocks.
+        for &eps in &[
+            0.0_f64,
+            f64::MIN_POSITIVE * 0.5,
+            1e-6,
+            0.5,
+            f64::MAX,
+            f64::INFINITY,
+            -2.0,
+            f64::NAN,
+        ] {
+            check_case::<f64>(19, 4, eps);
+        }
+        for &eps in &[
+            0.0_f32,
+            f32::MIN_POSITIVE * 0.5,
+            1e-6,
+            0.5,
+            f32::MAX,
+            f32::INFINITY,
+            -2.0,
+            f32::NAN,
+        ] {
+            check_case::<f32>(19, 4, eps);
+        }
+
+        // Subnormal `eps` whose reciprocal `-1.0 / eps` overflows to `-inf` must fall back to
+        // direct division rather than collapsing finite ratios `-d / eps` to `-inf`.
+        let sub_eps = f64::MIN_POSITIVE * 0.125;
+        let tiny_pts = Array2::from_shape_vec((2, 1), vec![0.0_f64, 5e-155]).unwrap();
+        let k_sub = dense_from_fn(&tiny_pts, &KernelMethod::Gaussian(sub_eps));
+        let expected_sub = (-2.5e-309_f64 / sub_eps).exp();
+        assert!((k_sub[(0, 1)] - expected_sub).abs() <= 1e-14);
+        assert_eq!(
+            k_sub[(0, 1)],
+            KernelMethod::Gaussian(sub_eps).distance(tiny_pts.row(0), tiny_pts.row(1))
+        );
+
+        let huge_eps = f64::MAX;
+        let huge_pts = Array2::from_shape_vec((2, 1), vec![0.0_f64, 1e154]).unwrap();
+        let k_huge = dense_from_fn(&huge_pts, &KernelMethod::Gaussian(huge_eps));
+        let expected_huge = (-1e308_f64 / huge_eps).exp();
+        assert!((k_huge[(0, 1)] - expected_huge).abs() <= 1e-14);
+        assert_eq!(
+            k_huge[(0, 1)],
+            KernelMethod::Gaussian(huge_eps).distance(huge_pts.row(0), huge_pts.row(1))
+        );
     }
 }
