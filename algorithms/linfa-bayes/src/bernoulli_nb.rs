@@ -99,9 +99,7 @@ where
 {
     // Thin wrapper around the corresponding method of NaiveBayes
     fn predict_inplace(&self, x: &ArrayBase<D, Ix2>, y: &mut Array1<L>) {
-        // Binarize data if the threshold is set
-        let xbin = self.binarize(x);
-        NaiveBayes::predict_inplace(self, &xbin, y);
+        NaiveBayes::predict_inplace(self, x, y);
     }
 
     fn default_target(&self, x: &ArrayBase<D, Ix2>) -> Array1<L> {
@@ -188,6 +186,7 @@ where
 {
     // Compute unnormalized posterior log probability
     fn joint_log_likelihood(&self, x: ArrayView2<F>) -> HashMap<&L, Array1<F>> {
+        let x = self.binarize(&x);
         let mut joint_log_likelihood = HashMap::new();
         for (class, info) in self.class_info.iter() {
             // Combine feature log probabilities, their negatives, and class priors to
@@ -256,6 +255,25 @@ mod tests {
     }
 
     #[test]
+    fn probabilities_use_binarization_threshold() -> Result<()> {
+        let x = array![[2.0f64], [3.0]];
+        let y = array![1usize, 2];
+        let data = DatasetView::new(x.view(), y.view());
+        let model = BernoulliNb::params().binarize(Some(2.0)).fit(&data)?;
+
+        // The threshold maps 2 to zero and 3 to one. With one sample per
+        // class and Laplace smoothing, the matching class has odds of 2:1.
+        let expected = array![[2. / 3., 1. / 3.], [1. / 3., 2. / 3.]];
+        assert_eq!(model.predict(&x), y);
+        let (proba, _) = model.predict_proba(x.view());
+        assert_abs_diff_eq!(proba, expected, epsilon = 1e-12);
+        let (log_proba, _) = model.predict_log_proba(x.view());
+        assert_abs_diff_eq!(log_proba, expected.mapv(f64::ln), epsilon = 1e-12);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_bnb_fit_with() -> Result<()> {
         let x = array![
             [-2., -1.],
@@ -308,7 +326,7 @@ mod tests {
         assert_abs_diff_eq!(pred, array![2]);
 
         // See: https://nlp.stanford.edu/IR-book/html/htmledition/the-bernoulli-model-1.html
-        let jll = fitted_clf.joint_log_likelihood(fitted_clf.binarize(&test).view());
+        let jll = fitted_clf.joint_log_likelihood(test.view());
         assert_abs_diff_eq!(jll.get(&1).unwrap()[0].exp(), 0.005, epsilon = 1e-3);
         assert_abs_diff_eq!(jll.get(&2).unwrap()[0].exp(), 0.022, epsilon = 1e-3);
 
