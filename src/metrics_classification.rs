@@ -190,6 +190,8 @@ impl<A> ConfusionMatrix<A> {
     /// Estimates the normalized cross-correlation between target and predicted variable. The MCC
     /// is more significant than precision or recall, because all four quadrants are included in
     /// the evaluation. A generalized evaluation for multiple labels is also included.
+    ///
+    /// The score is zero when all predictions or all targets belong to a single class.
     pub fn mcc(&self) -> f32 {
         let mut cov_xy = 0.0;
         for k in 0..self.members.len() {
@@ -210,6 +212,11 @@ impl<A> ConfusionMatrix<A> {
         for k in 0..self.members.len() {
             cov_xx += sum_over_rows[k] * (sum - sum_over_rows[k]);
             cov_yy += sum_over_cols[k] * (sum - sum_over_cols[k]);
+        }
+
+        // the correlation with a constant is undefined, use zero as no correlation
+        if cov_xx == 0.0 || cov_yy == 0.0 {
+            return 0.0;
         }
 
         cov_xy / cov_xx.sqrt() / cov_yy.sqrt()
@@ -682,6 +689,20 @@ mod tests {
         let f1 = x.f1_score();
 
         assert!(f1.is_nan());
+    }
+
+    #[test]
+    fn test_mcc_single_class() {
+        // the correlation with a constant is undefined, scikit-learn's `matthews_corrcoef` gives 0
+        for (predicted, ground_truth) in [
+            (array![0, 0, 0, 0], array![1, 1, 0, 1]), // constant predictions
+            (array![1, 1, 0, 1], array![0, 0, 0, 0]), // constant ground truth
+            (array![1, 1, 1, 1], array![0, 1, 2, 1]), // more than two classes
+            (array![1, 1, 1, 1], array![1, 1, 1, 1]), // a single class overall
+        ] {
+            let cm = predicted.confusion_matrix(&ground_truth).unwrap();
+            assert_eq!(cm.mcc(), 0.0, "{predicted} {ground_truth}");
+        }
     }
 
     #[test]
