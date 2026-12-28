@@ -1,0 +1,2 @@
+window.ALL_CRATES = [{"c":"linfa"},{"c":"linfa_bayes"},{"c":"linfa_clustering"},{"c":"linfa_datasets"},{"c":"linfa_elasticnet"},{"c":"linfa_ensemble"},{"c":"linfa_ftrl"},{"c":"linfa_hierarchical"},{"c":"linfa_ica"},{"c":"linfa_kernel"},{"c":"linfa_lars"},{"c":"linfa_linear"},{"c":"linfa_logistic"},{"c":"linfa_nn"},{"c":"linfa_pls"},{"c":"linfa_preprocessing"},{"c":"linfa_reduction"},{"c":"linfa_svm"},{"c":"linfa_trees"},{"c":"linfa_tsne"}];
+//{"start":21,"fragment_lengths":[13,20,25,23,25,23,19,27,18,21,19,21,23,17,18,28,24,18,20,19]}

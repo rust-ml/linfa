@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["error"],"struct":["BinaryClassLabels","ClassLabel","FittedLogisticRegression","MultiFittedLogisticRegression"],"trait":["DesignMatrix"],"type":["LogisticRegression","MultiLogisticRegression","ValidLogisticRegression","ValidMultiLogisticRegression"]};
