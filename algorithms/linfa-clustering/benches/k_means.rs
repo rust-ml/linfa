@@ -5,7 +5,7 @@ use criterion::{
 use linfa::benchmarks::config;
 use linfa::prelude::*;
 use linfa::DatasetBase;
-use linfa_clustering::{IncrKMeansError, KMeans, KMeansAlgorithm, KMeansInit};
+use linfa_clustering::{EMeans, IncrKMeansError, KMeans, KMeansAlgorithm, KMeansInit};
 use linfa_datasets::generate;
 use ndarray::Array2;
 use ndarray_rand::RandomExt;
@@ -169,18 +169,67 @@ fn k_means_init_bench(c: &mut Criterion) {
     }
 }
 
+fn e_means_bench(c: &mut Criterion) {
+    let mut rng = Xoshiro256Plus::seed_from_u64(40);
+    let n_clusters = 32;
+    let mut benchmark = c.benchmark_group("e_means");
+    config::set_default_benchmark_configs(&mut benchmark);
+    // Lloyd's algorithm takes seconds to converge on the largest dataset.
+    benchmark.sample_size(10);
+    benchmark.plot_config(PlotConfiguration::default().summary_scale(AxisScale::Logarithmic));
+
+    for (n_samples, n_features) in [(10_000, 5), (100_000, 10)] {
+        let rng = &mut rng;
+        let centroids = Array2::random_using((n_clusters, n_features), Uniform::new(-5., 5.), rng);
+        let mut records = generate::blobs(n_samples / n_clusters, &centroids, rng);
+        let remainder = n_samples % n_clusters;
+        if remainder > 0 {
+            let extra = generate::blobs(1, &centroids.slice(ndarray::s![..remainder, ..]), rng);
+            records.append(ndarray::Axis(0), extra.view()).unwrap();
+        }
+        assert_eq!(records.nrows(), n_samples);
+        let dataset = DatasetBase::from(records);
+        let id = format!("{n_features}feats-{n_samples}samples-{n_clusters}clusters");
+
+        let mut stats = Stats::default();
+        benchmark.bench_function(BenchmarkId::new("EMeans", &id), |bencher| {
+            bencher.iter(|| {
+                let m = EMeans::params_with_rng(black_box(n_clusters), black_box(rng.clone()))
+                    .fit(&dataset)
+                    .unwrap();
+                stats.add(m.inertia());
+            });
+        });
+        drop(stats);
+
+        let mut stats = Stats::default();
+        benchmark.bench_function(BenchmarkId::new("Lloyd", &id), |bencher| {
+            bencher.iter(|| {
+                let m = KMeans::params_with_rng(black_box(n_clusters), black_box(rng.clone()))
+                    .n_runs(1)
+                    .fit(&dataset)
+                    .unwrap();
+                stats.add(m.inertia());
+            });
+        });
+    }
+
+    benchmark.finish();
+}
+
 #[cfg(not(target_os = "windows"))]
 criterion_group! {
     name = benches;
     config = config::get_default_profiling_configs();
-    targets = k_means_bench, k_means_init_bench, k_means_incr_bench
+    targets = k_means_bench, k_means_init_bench, k_means_incr_bench, e_means_bench
 }
 #[cfg(target_os = "windows")]
 criterion_group!(
     benches,
     k_means_bench,
     k_means_init_bench,
-    k_means_incr_bench
+    k_means_incr_bench,
+    e_means_bench
 );
 
 criterion_main!(benches);

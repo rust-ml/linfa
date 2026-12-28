@@ -217,6 +217,21 @@ impl<F: Float> KMeans<F, L2Dist> {
 }
 
 impl<F: Float, D: Distance<F>> KMeans<F, D> {
+    /// A fitted model, for the other algorithms that produce K-means centroids.
+    pub(crate) fn from_parts(
+        centroids: Array2<F>,
+        cluster_count: Array1<F>,
+        inertia: F,
+        dist_fn: D,
+    ) -> Self {
+        Self {
+            centroids,
+            cluster_count,
+            inertia,
+            dist_fn,
+        }
+    }
+
     pub fn params_with<R: Rng>(nclusters: usize, rng: R, dist_fn: D) -> KMeansParams<F, R, D> {
         KMeansParams::new(nclusters, rng, dist_fn)
     }
