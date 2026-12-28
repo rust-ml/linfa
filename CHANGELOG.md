@@ -1,3 +1,9 @@
+Unreleased
+==========================
+New Algorithms
+--------------
+ * Regression trees (`DecisionTreeRegressor`) in `linfa-trees` by [@yfnaji]
+
 Version 0.9.0 - 2026-11-23
 ==========================
 New Algorithms

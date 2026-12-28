@@ -34,7 +34,7 @@ Where does `linfa` stand right now? [Are we learning yet?](http://www.arewelearn
 | [preprocessing](https://github.com/rust-ml/linfa/tree/master/algorithms/linfa-preprocessing/) | Normalization & Vectorization            | Tested / Benchmarked  | Pre-processing        | Contains data normalization/whitening and count vectorization/tf-idf                      |
 | [reduction](https://github.com/rust-ml/linfa/tree/master/algorithms/linfa-reduction/)         | Dimensionality reduction                 | Tested                | Pre-processing        | Diffusion mapping, Principal Component Analysis (PCA), Random projections                 |
 | [svm](https://github.com/rust-ml/linfa/tree/master/algorithms/linfa-svm/)                     | Support Vector Machines                  | Tested                | Supervised learning   | Classification or regression analysis of labeled datasets                                 |
-| [trees](https://github.com/rust-ml/linfa/tree/master/algorithms/linfa-trees/)                 | Decision trees                           | Tested / Benchmarked  | Supervised learning   | Linear decision trees                                                                     |
+| [trees](https://github.com/rust-ml/linfa/tree/master/algorithms/linfa-trees/)                 | Decision trees                           | Tested / Benchmarked  | Supervised learning   | Decision trees for classification and regression                                          |
 | [tsne](https://github.com/rust-ml/linfa/tree/master/algorithms/linfa-tsne/)                   | Dimensionality reduction                 | Tested                | Unsupervised learning | Contains exact solution and Barnes-Hut approximation t-SNE                                |
 
 
