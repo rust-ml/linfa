@@ -73,7 +73,7 @@ fn main() {
     println!("|---|---|---|---|---|---|---|");
     for n_features in [1_000, 5_000] {
         for density in [0.01, 0.1] {
-            for n_samples in [1_000, 10_000, 20_000] {
+            for n_samples in [1_000, 10_000] {
                 let (x, y) = make_problem(n_samples, n_features, density);
 
                 let csr_matrix = std::mem::size_of_val(x.data())

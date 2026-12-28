@@ -54,7 +54,9 @@ fn bench(c: &mut Criterion) {
 
     for n_features in [1_000, 5_000] {
         for density in [0.01, 0.1] {
-            for n_samples in [1_000, 10_000, 20_000] {
+            // 20 000 samples is left out: its dense fits take about a minute each, which made a
+            // full run take over 40 minutes.
+            for n_samples in [1_000, 10_000] {
                 let (x, y) = make_problem(n_samples, n_features, density);
                 let suffix = format!("{n_features}feats-{}pctDense", density * 100.0);
 
