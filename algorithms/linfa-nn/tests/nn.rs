@@ -190,6 +190,21 @@ macro_rules! nn_tests {
             }
 
             #[test]
+            fn indices_are_relative_to_the_training_view() {
+                let points = arr2(&[[8., 0.], [0., 0.], [1., 0.], [0., 0.], [3., 0.]]);
+                // Keep rows 4, 2 and 0. The two exact matches are outside the view.
+                let view = points.slice(ndarray::s![..;-2, ..]);
+                let nn = CommonNearestNeighbour::$builder
+                    .from_batch_with_leaf_size(&view, 1, L2Dist)
+                    .unwrap();
+                let query = aview1(&[0., 0.]);
+                let expected = arr2(&[[3., 0.], [1., 0.], [8., 0.]]);
+
+                assert_query(nn.k_nearest(query, 2).unwrap(), &expected, vec![1, 0]);
+                assert_query(nn.within_range(query, 2.).unwrap(), &expected, vec![1]);
+            }
+
+            #[test]
             fn degenerate() {
                 nn_test_degenerate(&CommonNearestNeighbour::$builder);
             }
