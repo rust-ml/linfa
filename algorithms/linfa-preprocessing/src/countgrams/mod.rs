@@ -329,6 +329,16 @@ impl CountVectorizer {
         &self.vec_vocabulary
     }
 
+    /// Number of documents used for fitting that contain each vocabulary entry, in the same order as
+    /// the `vocabulary` method.
+    pub(crate) fn document_frequencies(&self) -> Array1<usize> {
+        let mut document_frequencies = Array1::zeros(self.vocabulary.len());
+        for &(index, frequency) in self.vocabulary.values() {
+            document_frequencies[index] = frequency;
+        }
+        document_frequencies
+    }
+
     /// Counts the occurrence of each vocabulary entry in each document and keeps track of the overall
     /// document frequency of each entry.
     pub(crate) fn get_term_and_document_frequencies<T: ToString, D: Data<Elem = T>>(
