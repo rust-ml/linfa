@@ -61,8 +61,8 @@ fn p_values<F: Float, D: Data<Elem = F>>(
     // transpose element matrix such that we can shuffle columns
     let (n, m) = (data.ncols(), data.nrows());
     let mut flattened = Vec::with_capacity(n * m);
-    for i in 0..m {
-        for j in 0..n {
+    for j in 0..n {
+        for i in 0..m {
             flattened.push(data[(i, j)]);
         }
     }
@@ -78,7 +78,7 @@ fn p_values<F: Float, D: Data<Elem = F>>(
         }
 
         // create an ndarray and calculate the PCC for this distribution
-        let arr_view = ArrayView2::from_shape((m, n), &flattened).unwrap();
+        let arr_view = ArrayView2::from_shape((n, m), &flattened).unwrap();
         let correlation = pearson_correlation(&arr_view.t());
 
         // count the number of times that the re-shuffled distribution has a larger PCC than the
@@ -142,15 +142,15 @@ impl<F: Float> PearsonCorrelation<F> {
     /// The output looks like this (the p-value is in brackets behind the PCC):
     ///
     /// ```ignore
-    /// age                        +0.17 (0.61) +0.18 (0.62) +0.33 (0.34) +0.26 (0.47) +0.22 (0.54) -0.07 (0.83) +0.20 (0.60) +0.27 (0.54) +0.30 (0.41)
-    /// sex                                     +0.09 (0.74) +0.24 (0.59) +0.04 (0.91) +0.14 (0.74) -0.38 (0.28) +0.33 (0.30) +0.15 (0.74) +0.21 (0.58)
-    /// body mass index                                      +0.39 (0.20) +0.25 (0.45) +0.26 (0.51) -0.37 (0.31) +0.41 (0.24) +0.45 (0.21) +0.39 (0.21)
-    /// blood pressure                                                    +0.24 (0.54) +0.19 (0.56) -0.18 (0.61) +0.26 (0.45) +0.39 (0.20) +0.39 (0.16)
-    /// t-cells                                                                        +0.90 (0.00) +0.05 (0.89) +0.54 (0.05) +0.52 (0.10) +0.33 (0.37)
-    /// low-density lipoproteins                                                                    -0.20 (0.53) +0.66 (0.04) +0.32 (0.42) +0.29 (0.42)
-    /// high-density lipoproteins                                                                                -0.74 (0.02) -0.40 (0.21) -0.27 (0.42)
-    /// thyroid stimulating hormone                                                                                           +0.62 (0.04) +0.42 (0.21)
-    /// lamotrigine                                                                                                                        +0.47 (0.14)
+    /// age                        +0.17 (0.00) +0.18 (0.00) +0.33 (0.00) +0.26 (0.00) +0.22 (0.00) -0.07 (0.15) +0.20 (0.00) +0.27 (0.00) +0.30 (0.00)
+    /// sex                                     +0.09 (0.08) +0.24 (0.00) +0.04 (0.35) +0.14 (0.00) -0.38 (0.00) +0.33 (0.00) +0.15 (0.00) +0.21 (0.00)
+    /// body mass index                                      +0.39 (0.00) +0.25 (0.00) +0.26 (0.00) -0.37 (0.00) +0.41 (0.00) +0.45 (0.00) +0.39 (0.00)
+    /// blood pressure                                                    +0.24 (0.00) +0.19 (0.00) -0.18 (0.00) +0.26 (0.00) +0.39 (0.00) +0.39 (0.00)
+    /// t-cells                                                                        +0.90 (0.00) +0.05 (0.31) +0.54 (0.00) +0.52 (0.00) +0.33 (0.00)
+    /// low-density lipoproteins                                                                    -0.20 (0.00) +0.66 (0.00) +0.32 (0.00) +0.29 (0.00)
+    /// high-density lipoproteins                                                                                -0.74 (0.00) -0.40 (0.00) -0.27 (0.00)
+    /// thyroid stimulating hormone                                                                                           +0.62 (0.00) +0.42 (0.00)
+    /// lamotrigine                                                                                                                        +0.47 (0.00)
     /// blood sugar level
     /// ```
     pub fn from_dataset<D: Data<Elem = F>, T>(
@@ -291,7 +291,8 @@ impl<F: Float> fmt::Display for PearsonCorrelation<F> {
 #[cfg(test)]
 mod tests {
     use crate::DatasetBase;
-    use ndarray::{concatenate, Array, Axis};
+    use approx::assert_abs_diff_eq;
+    use ndarray::{array, concatenate, Array, Axis};
     use ndarray_rand::{rand_distr::Uniform, RandomExt};
     use rand::{rngs::SmallRng, SeedableRng};
 
@@ -320,5 +321,27 @@ mod tests {
 
         assert!(corr.get_coeffs().mapv(|x| 1. - x).sum() < 1e-2);
         assert!(corr.get_p_values().unwrap().sum() < 1e-2);
+    }
+
+    #[test]
+    fn p_values_match_exact_permutation_test() {
+        let data = array![
+            [25., 41., 7.],
+            [32., 36., 3.],
+            [38., 52., 9.],
+            [41., 45., 4.],
+            [47., 61., 8.],
+            [52., 48., 1.],
+            [55., 70., 6.],
+            [61., 53., 2.]
+        ];
+        let corr = DatasetBase::from(data).pearson_correlation_with_p_value(10_000);
+
+        // share of all 8! orders of the second feature with a larger absolute PCC
+        assert_abs_diff_eq!(
+            corr.get_p_values().unwrap(),
+            &array![0.063, 0.325, 0.413],
+            epsilon = 0.03
+        );
     }
 }
