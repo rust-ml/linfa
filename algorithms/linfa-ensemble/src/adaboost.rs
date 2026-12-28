@@ -9,7 +9,7 @@ use ndarray::{Array1, Array2, Axis};
 use ndarray_rand::rand::distributions::WeightedIndex;
 use ndarray_rand::rand::prelude::*;
 use ndarray_rand::rand::Rng;
-use std::{cmp::Eq, collections::HashMap, hash::Hash};
+use std::{cmp::Eq, collections::BTreeMap, hash::Hash};
 
 #[cfg(feature = "serde")]
 use serde_crate::{Deserialize, Serialize};
@@ -43,7 +43,7 @@ const PERFECT_MODEL_WEIGHT: f64 = 1e6;
 ///
 /// The final prediction is computed using weighted majority voting:
 /// - Each model's prediction is weighted by its alpha value
-/// - The class with the highest weighted vote is selected
+/// - The class with the highest weighted vote is selected, or the lowest class if there is a tie
 ///
 /// ## Example
 ///
@@ -127,8 +127,9 @@ where
             all_predictions.push(pred);
         }
 
-        // Create a map for each sample to accumulate weighted votes
-        let mut prediction_maps = y_array.map(|_| HashMap::new());
+        // Create a map for each sample to accumulate weighted votes, sorted by class so that ties are
+        // always resolved in the same way
+        let mut prediction_maps = y_array.map(|_| BTreeMap::new());
 
         // Accumulate weighted predictions from each model
         for (model_idx, prediction) in all_predictions.iter().enumerate() {
@@ -142,10 +143,12 @@ where
             }
         }
 
-        // For each sample, select the class with the highest weighted vote
+        // For each sample, select the class with the highest weighted vote, and the lowest class if
+        // there is a tie (`max_by` returns the last maximum)
         let final_predictions = prediction_maps.map(|votes| {
             votes
                 .iter()
+                .rev()
                 .max_by(|(_, v1), (_, v2)| v1.partial_cmp(v2).unwrap())
                 .map(|(k, _)| (*k).into())
                 .expect("No predictions found")

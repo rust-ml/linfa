@@ -103,8 +103,9 @@ pub use hyperparams::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use linfa::prelude::{Fit, Predict, ToConfusionMatrix};
+    use linfa::prelude::{Fit, Predict, PredictInplace, ToConfusionMatrix};
     use linfa_trees::DecisionTree;
+    use ndarray::{Array1, Array2};
     use ndarray_rand::rand::SeedableRng;
     use rand::rngs::SmallRng;
 
@@ -147,6 +148,50 @@ mod tests {
         let cm = predictions.confusion_matrix(&test).unwrap();
         let acc = cm.accuracy();
         assert!(acc >= 0.9, "Expected accuracy to be above 90%, got {}", acc);
+    }
+
+    /// Predicts the same class for every sample.
+    struct Constant(usize);
+
+    impl PredictInplace<Array2<f64>, Array1<usize>> for Constant {
+        fn predict_inplace(&self, _x: &Array2<f64>, y: &mut Array1<usize>) {
+            y.fill(self.0);
+        }
+
+        fn default_target(&self, x: &Array2<f64>) -> Array1<usize> {
+            Array1::zeros(x.nrows())
+        }
+    }
+
+    #[test]
+    fn test_ensemble_learner_ties_pick_the_first_vote() {
+        let model = EnsembleLearner {
+            models: vec![
+                Constant(1),
+                Constant(2),
+                Constant(0),
+                Constant(2),
+                Constant(1),
+            ],
+            model_features: vec![vec![0]; 5],
+        };
+
+        let predictions = model.predict(&Array2::zeros((100, 1)));
+
+        assert_eq!(predictions, Array1::from_elem(100, 1));
+    }
+
+    #[test]
+    fn test_adaboost_ties_pick_the_lowest_class() {
+        let model = AdaBoost {
+            models: vec![Constant(2), Constant(1), Constant(0)],
+            model_weights: vec![1.0, 1.0, 0.5],
+            classes: vec![0, 1, 2],
+        };
+
+        let predictions = model.predict(&Array2::zeros((100, 1)));
+
+        assert_eq!(predictions, Array1::from_elem(100, 1));
     }
 
     #[test]
