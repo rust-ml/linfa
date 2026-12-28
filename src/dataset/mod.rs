@@ -410,6 +410,7 @@ mod tests {
 
         // Shuffle
         dataset = dataset.shuffle(&mut rng);
+        assert!(dataset.weights().is_none());
 
         // Bootstrap samples
         {
@@ -1093,6 +1094,7 @@ mod tests {
             array![[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]],
             array![0., 1., 3.],
         )
+        .with_weights(array![1., 4., 7.])
         .with_feature_names(f_names.clone())
         .with_target_names(t_names.clone());
 
@@ -1100,6 +1102,7 @@ mod tests {
 
         assert_abs_diff_ne!(dataset.records(), shuffled.records());
         assert_abs_diff_ne!(dataset.targets(), shuffled.targets());
+        assert_eq!(shuffled.weights, shuffled.records().column(0));
         assert_eq!(f_names, shuffled.feature_names());
         assert_eq!(t_names, shuffled.target_names());
     }

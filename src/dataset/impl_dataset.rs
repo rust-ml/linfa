@@ -702,8 +702,14 @@ where
         let records = self.records().select(Axis(0), &indices);
         let targets = self.as_targets().select(Axis(0), &indices);
         let targets = T::new_targets(targets);
+        let weights = if self.weights.len() == self.nsamples() {
+            self.weights.select(Axis(0), &indices)
+        } else {
+            Array1::zeros(0)
+        };
 
         DatasetBase::new(records, targets)
+            .with_weights(weights)
             .with_feature_names(self.feature_names().to_vec())
             .with_target_names(self.target_names().to_vec())
     }
