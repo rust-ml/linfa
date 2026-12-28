@@ -44,7 +44,12 @@ rand = "0.8"
 rand_xoshiro = "0.6"
 criterion = "0.5"
 linfa = { version = "0.9.0", path = "../..", features = ["benchmarks"] }
+ndarray-rand = "0.15"
 
 [[bench]]
 name = "sparse_vs_dense"
+harness = false
+
+[[bench]]
+name = "fit"
 harness = false

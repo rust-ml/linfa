@@ -1,7 +1,7 @@
 use crate::float::Float;
 use linfa::dataset::Records;
 use ndarray::linalg::Dot;
-use ndarray::{Array1, Array2, ArrayBase, Data, Ix1, Ix2};
+use ndarray::{Array1, Array2, ArrayBase, Axis, Data, Ix1, Ix2};
 use sprs::{CsMatBase, SpIndex};
 use std::ops::Deref;
 
@@ -39,8 +39,13 @@ impl<F: Float, D: Data<Elem = F>> DesignMatrix<F> for ArrayBase<D, Ix2> {
         self.dot(m)
     }
 
+    /// Computed as a matrix product. Without BLAS, ndarray computes a matrix-vector product one
+    /// row of `xᵀ` at a time, which walks each column of a row-major `x` with a stride of a full
+    /// row: one cache line per element once `x` has more than a few columns. The matrix product
+    /// packs `x` into cache-sized blocks instead.
     fn t_dot_vec<S: Data<Elem = F>>(&self, v: &ArrayBase<S, Ix1>) -> Array1<F> {
-        self.t().dot(v)
+        let v = v.view().insert_axis(Axis(1));
+        self.t().dot(&v).remove_axis(Axis(1))
     }
 
     fn t_dot_mat<S: Data<Elem = F>>(&self, m: &ArrayBase<S, Ix2>) -> Array2<F> {
