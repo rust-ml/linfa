@@ -1,7 +1,6 @@
 //! Linear Scaling methods
 
 use crate::error::{PreprocessingError, Result};
-use approx::abs_diff_eq;
 use linfa::dataset::{AsTargets, DatasetBase, Float, WithLapack};
 use linfa::traits::{Fit, Transformer};
 #[cfg(not(feature = "blas"))]
@@ -31,6 +30,16 @@ pub enum ScalingMethod<F: Float> {
 }
 
 impl<F: Float> ScalingMethod<F> {
+    fn inverse_scale(value: F) -> F {
+        // Keep the identity scale for zero or a reciprocal that overflows.
+        let inverse = value.recip();
+        if inverse.is_infinite() {
+            F::one()
+        } else {
+            inverse
+        }
+    }
+
     pub(crate) fn fit<D: Data<Elem = F>>(
         &self,
         records: &ArrayBase<D, Ix2>,
@@ -53,14 +62,9 @@ impl<F: Float> ScalingMethod<F> {
         // safe unwrap because of above zero records check
         let means = records.mean_axis(Axis(0)).unwrap();
         let std_devs = if with_std {
-            records.std_axis(Axis(0), F::zero()).mapv(|s| {
-                if abs_diff_eq!(s, F::zero()) {
-                    // if feature is constant then don't scale
-                    F::one()
-                } else {
-                    F::one() / s
-                }
-            })
+            records
+                .std_axis(Axis(0), F::zero())
+                .mapv(Self::inverse_scale)
         } else {
             Array1::ones(records.dim().1)
         };
@@ -94,12 +98,7 @@ impl<F: Float> ScalingMethod<F> {
                 |&x, &prev| if x > prev { x } else { prev },
             );
         Zip::from(&mut scales).and(&mins).for_each(|max, min| {
-            if abs_diff_eq!(*max - *min, F::zero()) {
-                // if feature is constant then don't scale
-                *max = F::one();
-            } else {
-                *max = F::one() / (*max - *min);
-            }
+            *max = Self::inverse_scale(*max - *min);
         });
         Ok(LinearScaler {
             offsets: mins,
@@ -113,13 +112,7 @@ impl<F: Float> ScalingMethod<F> {
             return Err(PreprocessingError::NotEnoughSamples);
         }
         let scales: Array1<F> = records.map_axis(Axis(0), |col| {
-            let norm_max = F::cast(col.with_lapack().norm_max());
-            if abs_diff_eq!(norm_max, F::zero()) {
-                // if feature is constant at zero then don't scale
-                F::one()
-            } else {
-                F::one() / norm_max
-            }
+            Self::inverse_scale(F::cast(col.with_lapack().norm_max()))
         });
 
         let offsets = Array1::zeros(records.dim().1);
@@ -331,6 +324,40 @@ mod tests {
         has_autotraits::<LinearScaler<f64>>();
         has_autotraits::<LinearScalerParams<f64>>();
         has_autotraits::<ScalingMethod<f64>>();
+    }
+
+    #[test]
+    fn test_small_nonzero_features() {
+        let x = f32::EPSILON / 4.0;
+        let dataset = DatasetBase::from(array![[-x], [x]]);
+        let scaled = [
+            LinearScaler::standard(),
+            LinearScaler::min_max(),
+            LinearScaler::max_abs(),
+        ]
+        .map(|params| {
+            params
+                .fit(&dataset)
+                .unwrap()
+                .transform(dataset.records().clone())
+        });
+        assert_eq!(
+            scaled,
+            [
+                array![[-1.0], [1.0]],
+                array![[0.0], [1.0]],
+                array![[-1.0], [1.0]]
+            ]
+        );
+    }
+
+    #[test]
+    fn test_unrepresentable_reciprocal() {
+        let dataset = DatasetBase::from(array![[0.0], [f64::from_bits(1)]]);
+        for params in [LinearScaler::min_max(), LinearScaler::max_abs()] {
+            let scaler = params.fit(&dataset).unwrap();
+            assert_eq!(scaler.scales(), &array![1.0]);
+        }
     }
 
     #[test]
