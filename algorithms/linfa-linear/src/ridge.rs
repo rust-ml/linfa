@@ -11,7 +11,8 @@ use ndarray::{s, Array1, Array2, ArrayBase, Axis, Data, Ix2};
 ///
 /// `sum(w_i * (y_i - x_i.dot(beta) - b)^2) / sum(w_i) + alpha * ||beta||²`.
 ///
-/// Weights default to one. As in elastic net, the loss is averaged, so scaling
+/// Weights default to one. They must be finite and non-negative, with at
+/// least one positive weight. As in elastic net, the loss is averaged, so scaling
 /// all sample weights by a positive constant does not change the fit.
 /// The solver uses an augmented least-squares system, which remains full rank
 /// even with collinear features or more features than samples.
@@ -99,12 +100,18 @@ impl<F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = F>>
             None
         } else {
             if weights.len() != n {
-                return Err(linfa::Error::MismatchedShapes(n, weights.len()).into());
+                return Err(linfa::Error::MismatchedShapes(weights.len(), n).into());
             }
             // Accumulate in f64 because even two finite f32 weights can overflow.
-            let total = weights.iter().map(|&w| f64::from(w)).sum::<f64>();
-            if total == 0. || weights.iter().any(|&w| w < 0. || !w.is_finite()) {
-                return Err(LinearError::InvalidWeights);
+            let mut total = 0.0;
+            for &w in weights {
+                if w < 0. || !w.is_finite() {
+                    return Err(LinearError::InvalidWeights(F::cast(w)));
+                }
+                total += f64::from(w);
+            }
+            if total == 0. {
+                return Err(LinearError::ZeroWeightSum);
             }
             Some(weights.mapv(|w| F::cast(f64::from(w) / total)))
         };
@@ -267,20 +274,29 @@ mod tests {
                 Err(LinearError::InvalidPenalty(_))
             ));
         }
-        for weights in [
-            array![0., 0.],
-            array![-1., 2.],
-            array![1., f32::INFINITY],
-            array![f32::NAN, 1.],
-        ] {
+        assert!(matches!(
+            Ridge::params().fit(&data.with_weights(array![1.])),
+            Err(LinearError::BaseCrate(linfa::Error::MismatchedShapes(1, 2)))
+        ));
+    }
+
+    #[test]
+    fn distinguishes_invalid_weights_from_zero_total() {
+        let data = Dataset::new(array![[0.], [1.]], array![2., 6.]);
+        let ridge = Ridge::<f64>::params();
+        for bad in [-1., f32::INFINITY, f32::NEG_INFINITY] {
             assert!(matches!(
-                Ridge::params().fit(&data.clone().with_weights(weights)),
-                Err(LinearError::InvalidWeights)
+                ridge.fit(&data.clone().with_weights(array![1., bad])),
+                Err(LinearError::InvalidWeights(w)) if w == f64::from(bad)
             ));
         }
         assert!(matches!(
-            Ridge::params().fit(&data.with_weights(array![1.])),
-            Err(LinearError::BaseCrate(linfa::Error::MismatchedShapes(2, 1)))
+            ridge.fit(&data.clone().with_weights(array![f32::NAN, 1.])),
+            Err(LinearError::InvalidWeights(w)) if w.is_nan()
+        ));
+        assert!(matches!(
+            ridge.fit(&data.with_weights(array![0., 0.])),
+            Err(LinearError::ZeroWeightSum)
         ));
     }
 }

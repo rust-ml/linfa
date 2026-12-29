@@ -65,17 +65,18 @@ impl<F: Float> ClassHistogram<F> {
         // apply smoothing to feature counts
         let feature_count_smoothed = feature_count.mapv(|x| x + alpha);
 
+        // update class count
+        *class_count += x_new.nrows();
+
         // compute total count (smoothed)
         let count = if total_count {
-            F::cast(x_new.nrows()) + alpha * F::cast(2)
+            F::cast(*class_count) + alpha * F::cast(2)
         } else {
             feature_count_smoothed.sum()
         };
 
         // compute log probabilities of each feature
         *feature_log_prob = feature_count_smoothed.mapv(|x| x.ln() - count.ln());
-        // update class count
-        *class_count += x_new.nrows();
     }
 }
 

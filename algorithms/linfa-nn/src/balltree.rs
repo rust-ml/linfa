@@ -38,25 +38,19 @@ fn partition<F: Float>(
         .0;
 
     let mid = points.len() / 2;
-    // Compute median on the chosen dimension in linear time
-    let median = order_stat::kth_by(&mut points, mid, |p1, p2| {
+    // Compute median on the chosen dimension in linear time. This also leaves the points before
+    // `mid` no greater than the median and the points after it no smaller.
+    let (_, median, _) = points.select_nth_unstable_by(mid, |p1, p2| {
         p1.0[max_spread_dim]
             .partial_cmp(&p2.0[max_spread_dim])
             .expect("NaN in data")
-    })
-    .0
-    .reborrow();
+    });
+    let median = median.0.reborrow();
 
-    let (mut left, mut right): (Vec<_>, Vec<_>) = points
-        .into_iter()
-        .partition(|pt| pt.0[max_spread_dim] < median[max_spread_dim]);
-    // We can get an empty left partition with degenerate data where all points are equal and
-    // gathered in the right partition.  This ensures that the larger partition will always shrink,
-    // guaranteeing algorithm termination.
-    if left.is_empty() {
-        left.push(right.pop().unwrap());
-    }
-    (left, median, right)
+    // Splitting by position rather than by comparing with the median keeps both halves the same
+    // size even when many points tie with the median, so the tree depth stays logarithmic.
+    let right = points.split_off(mid);
+    (points, median, right)
 }
 
 // Calculates radius of a bounding sphere
@@ -381,13 +375,39 @@ mod test {
             43.21f64.sqrt(),
         );
 
-        // Degenerate data
+        // Degenerate data is still split in half
         assert_partition(
             arr2(&[[1.4, 4.3], [1.4, 4.3], [1.4, 4.3], [1.4, 4.3]]),
-            arr2(&[[1.4, 4.3]]),
+            arr2(&[[1.4, 4.3], [1.4, 4.3]]),
             arr1(&[1.4, 4.3]),
-            arr2(&[[1.4, 4.3], [1.4, 4.3], [1.4, 4.3]]),
+            arr2(&[[1.4, 4.3], [1.4, 4.3]]),
             0.0,
         );
+    }
+
+    fn depth(tree: &BallTreeInner<f64>) -> usize {
+        match tree {
+            BallTreeInner::Leaf { .. } => 1,
+            BallTreeInner::Branch { left, right, .. } => 1 + depth(left).max(depth(right)),
+        }
+    }
+
+    /// Ties with the median used to move a single point per level, so the depth grew linearly with
+    /// the number of points and the build overflowed the stack on large datasets.
+    #[test]
+    fn depth_with_ties() {
+        // All points identical
+        let points = Array2::<f64>::ones((10_000, 2));
+        let tree = BallTreeIndex::new(&points, 2, L2Dist).unwrap();
+        assert!(depth(&tree.tree) <= 14);
+
+        // The widest feature is zero for most points
+        let points = Array2::from_shape_fn((10_000, 2), |(i, j)| match (j, i % 5) {
+            (0, 0..=2) => 0.,
+            (0, _) => i as f64,
+            _ => 1.,
+        });
+        let tree = BallTreeIndex::new(&points, 2, L2Dist).unwrap();
+        assert!(depth(&tree.tree) <= 14);
     }
 }

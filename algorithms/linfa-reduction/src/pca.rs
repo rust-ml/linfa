@@ -2,8 +2,11 @@
 //!
 //! Principal Component Analysis is a common technique for data and dimensionality reduction. It
 //! reduces the dimensionality of the data while retaining most of the variance. This is
-//! done by projecting the data to a lower dimensional space with SVD and eigenvalue analysis. This
-//! implementation uses the `TruncatedSvd` routine in `ndarray-linalg` which employs LOBPCG.
+//! done by projecting the data to a lower dimensional space with SVD and eigenvalue analysis.
+//!
+//! When the data has few features or few samples, the singular vectors are computed from a dense
+//! eigendecomposition of the smaller Gram matrix (`XᵀX` or `XXᵀ`). Otherwise, this implementation
+//! uses a truncated SVD based on LOBPCG.
 //!
 //! # Example
 //!
@@ -22,9 +25,10 @@
 //! ```
 //!
 use crate::error::{ReductionError, Result};
+use linfa_linalg::eigh::{EigSort, EighInto};
 #[cfg(not(feature = "blas"))]
 use linfa_linalg::{lobpcg::TruncatedSvd, Order};
-use ndarray::{Array1, Array2, ArrayBase, Axis, Data, Ix2};
+use ndarray::{s, Array1, Array2, ArrayBase, ArrayView2, Axis, Data, Ix2};
 #[cfg(feature = "blas")]
 use ndarray_linalg::{TruncatedOrder, TruncatedSvd};
 use rand::{prelude::SmallRng, SeedableRng};
@@ -61,6 +65,46 @@ impl PcaParams {
     }
 }
 
+/// Whether to decompose an `nrows × ncols` matrix with a dense eigendecomposition of its Gram
+/// matrix rather than with LOBPCG.
+///
+/// The dense route costs about `s³` for `s = min(nrows, ncols)`, and is faster unless `s` is large
+/// and the matrix is close to square. It is also always reliable, while LOBPCG can fail to converge.
+fn use_dense_solver(nrows: usize, ncols: usize, k: usize) -> bool {
+    let (small, large) = (nrows.min(ncols), nrows.max(ncols));
+    k <= small && (small <= 200 || (small <= 700 && large >= 10 * small))
+}
+
+/// The `k` largest singular values of `x` and the matching right singular vectors (as rows),
+/// computed from the eigendecomposition of the smaller of `xᵀx` and `xxᵀ`.
+fn dense_svd(x: ArrayView2<f64>, k: usize) -> Result<(Array1<f64>, Array2<f64>)> {
+    let tall = x.nrows() >= x.ncols();
+    let gram = if tall { x.t().dot(&x) } else { x.dot(&x.t()) };
+    let (eigvals, eigvecs) = gram.eigh_into()?.sort_eig_desc();
+
+    let sigma = eigvals.slice(s![..k]).mapv(|v| v.max(0.).sqrt());
+    let eigvecs = eigvecs.slice(s![.., ..k]);
+
+    let v_t = if tall {
+        // The eigenvectors of `xᵀx` are the right singular vectors.
+        eigvecs.t().to_owned()
+    } else {
+        // The eigenvectors of `xxᵀ` are the left singular vectors `u`, and `v = xᵀu / σ`.
+        // Normalising instead of dividing by `σ` gives the same vectors and stays finite when `σ`
+        // is zero.
+        let mut v_t = eigvecs.t().dot(&x);
+        for mut row in v_t.rows_mut() {
+            let norm = row.dot(&row).sqrt();
+            if norm > 0. {
+                row /= norm;
+            }
+        }
+        v_t
+    };
+
+    Ok((sigma, v_t))
+}
+
 /// Fit a PCA model given a dataset
 ///
 /// The Principal Component Analysis takes the records of a dataset and tries to find the best
@@ -90,14 +134,19 @@ impl<T, D: Data<Elem = f64>> Fit<ArrayBase<D, Ix2>, T, ReductionError> for PcaPa
         let x = x - &mean;
 
         // estimate Singular Value Decomposition
-        #[cfg(feature = "blas")]
-        let result =
-            TruncatedSvd::new(x, TruncatedOrder::Largest).decompose(self.embedding_size)?;
-        #[cfg(not(feature = "blas"))]
-        let result = TruncatedSvd::new_with_rng(x, Order::Largest, SmallRng::seed_from_u64(42))
-            .decompose(self.embedding_size)?;
         // explained variance is the spectral distribution of the eigenvalues
-        let (_, sigma, mut v_t) = result.values_vectors();
+        let (sigma, mut v_t) = if use_dense_solver(x.nrows(), x.ncols(), self.embedding_size) {
+            dense_svd(x.view(), self.embedding_size)?
+        } else {
+            #[cfg(feature = "blas")]
+            let result =
+                TruncatedSvd::new(x, TruncatedOrder::Largest).decompose(self.embedding_size)?;
+            #[cfg(not(feature = "blas"))]
+            let result = TruncatedSvd::new_with_rng(x, Order::Largest, SmallRng::seed_from_u64(42))
+                .decompose(self.embedding_size)?;
+            let (_, sigma, v_t) = result.values_vectors();
+            (sigma, v_t)
+        };
 
         // cut singular values to avoid numerical problems
         let sigma = sigma.mapv(|x| x.max(1e-8));
@@ -441,5 +490,44 @@ mod tests {
             array![1. / 3., 1. / 3., 1. / 3.],
             epsilon = 1e-6
         );
+    }
+
+    /// PCA used to panic in LOBPCG ("NaN values in array") on most datasets of this kind.
+    #[test]
+    fn test_correlated_features() {
+        for seed in 0..4 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let z = Array2::random_using((10_000, 20), StandardNormal, &mut rng);
+            let mixing: Array2<f64> = Array2::random_using((20, 20), StandardNormal, &mut rng);
+            let dataset = Dataset::from(z.dot(&mixing));
+
+            let model = Pca::params(2).fit(&dataset).unwrap();
+            let components = model.components();
+            assert_abs_diff_eq!(
+                components.dot(&components.t()),
+                Array2::eye(2),
+                epsilon = 1e-10
+            );
+        }
+    }
+
+    /// With fewer samples than features, `k = nsamples - 1` components span the centred data, so
+    /// projecting and reconstructing gives the data back.
+    #[test]
+    fn test_more_features_than_samples() {
+        let mut rng = SmallRng::seed_from_u64(42);
+        let x: Array2<f64> = Array2::random_using((20, 300), StandardNormal, &mut rng);
+        let dataset = Dataset::from(x.clone());
+
+        let model = Pca::params(19).fit(&dataset).unwrap();
+        let components = model.components();
+        assert_abs_diff_eq!(
+            components.dot(&components.t()),
+            Array2::eye(19),
+            epsilon = 1e-10
+        );
+
+        let reconstructed = model.inverse_transform(model.predict(&dataset));
+        assert_abs_diff_eq!(reconstructed, x, epsilon = 1e-10);
     }
 }

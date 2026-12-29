@@ -7,6 +7,8 @@
 //! ## Current state
 //! `linfa-logistic` provides a pure Rust implementation of a [binomial logistic regression model](LogisticRegression) and a [multinomial logistic regression model](MultiLogisticRegression).
 //!
+//! Both models accept dense `ndarray` matrices as well as sparse `sprs::CsMat` / `sprs::CsMatView` matrices (CSR or CSC) as input records, for fitting and prediction.
+//!
 //! ## Examples
 //!
 //! There is an usage example in the `examples/` directory. To run, use:
@@ -26,10 +28,11 @@ use linfa::dataset::AsSingleTargets;
 use linfa::prelude::DatasetBase;
 use linfa::traits::{Fit, PredictInplace};
 use ndarray::{
-    s, Array, Array1, Array2, ArrayBase, ArrayView, ArrayView2, Axis, CowArray, Data, DataMut,
-    Dimension, IntoDimension, Ix1, Ix2, RemoveAxis, Slice, Zip,
+    s, Array, Array1, Array2, ArrayBase, ArrayView, Axis, CowArray, Data, Dimension, IntoDimension,
+    Ix1, Ix2, RemoveAxis, Slice, Zip,
 };
 use ndarray_stats::QuantileExt;
+use std::cell::RefCell;
 use std::default::Default;
 
 #[cfg(feature = "serde")]
@@ -38,10 +41,12 @@ use serde_crate::de::DeserializeOwned;
 use serde_crate::{Deserialize, Serialize};
 
 mod argmin_param;
+mod design_matrix;
 mod float;
 mod hyperparams;
 
 use argmin_param::*;
+pub use design_matrix::DesignMatrix;
 use float::Float;
 use hyperparams::{LogisticRegressionParams, LogisticRegressionValidParams};
 
@@ -127,18 +132,18 @@ impl<F: Float, D: Dimension> LogisticRegressionValidParams<F, D> {
 
     /// Ensure that `x` and `y` have the right shape and that all data and
     /// configuration parameters are finite.
-    fn validate_data<A: Data<Elem = F>, B: Data<Elem = F>>(
+    fn validate_data<X: DesignMatrix<F>, B: Data<Elem = F>>(
         &self,
-        x: &ArrayBase<A, Ix2>,
+        x: &X,
         y: &ArrayBase<B, D>,
     ) -> Result<()> {
-        if x.shape()[0] != y.shape()[0] {
-            return Err(Error::MismatchedShapes(x.shape()[0], y.shape()[0]));
+        if x.nsamples() != y.shape()[0] {
+            return Err(Error::MismatchedShapes(x.nsamples(), y.shape()[0]));
         }
-        if x.iter().any(|x| !x.is_finite()) || y.iter().any(|y| !y.is_finite()) {
+        if !x.all_finite() || y.iter().any(|y| !y.is_finite()) {
             return Err(Error::InvalidValues);
         }
-        self.validate_init_dims(x.shape()[1], y.shape().get(1).copied())?;
+        self.validate_init_dims(x.nfeatures(), y.shape().get(1).copied())?;
         Ok(())
     }
 
@@ -165,17 +170,12 @@ impl<F: Float, D: Dimension> LogisticRegressionValidParams<F, D> {
     }
 
     /// Create a `LogisticRegressionProblem`.
-    fn setup_problem<'a, A: Data<Elem = F>>(
+    fn setup_problem<'a, X: DesignMatrix<F>>(
         &self,
-        x: &'a ArrayBase<A, Ix2>,
+        x: &'a X,
         target: Array<F, D>,
-    ) -> LogisticRegressionProblem<'a, F, A, D> {
-        LogisticRegressionProblem {
-            x,
-            target,
-            alpha: self.alpha,
-            offset: self.offset.clone(),
-        }
+    ) -> LogisticRegressionProblem<'a, F, X, D> {
+        LogisticRegressionProblem::new(x, target, self.alpha, self.offset.clone())
     }
 
     /// Create the LBFGS solver using MoreThuenteLineSearch and set gradient
@@ -208,13 +208,13 @@ impl<
     }
 }
 
-impl<C: Ord + Clone, F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = C>>
-    Fit<ArrayBase<D, Ix2>, T, Error> for ValidLogisticRegression<F>
+impl<C: Ord + Clone, F: Float, X: DesignMatrix<F>, T: AsSingleTargets<Elem = C>> Fit<X, T, Error>
+    for ValidLogisticRegression<F>
 {
     type Object = FittedLogisticRegression<F, C>;
 
-    /// Given a 2-dimensional feature matrix array `x` with shape
-    /// (n_samples, n_features) and an array of target classes to predict,
+    /// Given a 2-dimensional feature matrix `x` with shape (n_samples, n_features), either a
+    /// dense `ndarray` array or a sparse `sprs` matrix, and an array of target classes to predict,
     /// create a `FittedLinearRegression` object which allows making
     /// predictions.
     ///
@@ -229,30 +229,30 @@ impl<C: Ord + Clone, F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = C>>
     /// i.e. any values are `Inf` or `NaN`, `y` doesn't have as many items as
     /// `x` has rows, or if other parameters (gradient_tolerance, alpha) have
     /// been set to inalid values.
-    fn fit(&self, dataset: &DatasetBase<ArrayBase<D, Ix2>, T>) -> Result<Self::Object> {
+    fn fit(&self, dataset: &DatasetBase<X, T>) -> Result<Self::Object> {
         let (x, y) = (dataset.records(), dataset.targets());
         let (labels, target) = label_classes(y)?;
         self.validate_data(x, &target)?;
 
         if let Some(ref offset) = self.offset {
-            if offset.len() != x.nrows() {
+            if offset.len() != x.nsamples() {
                 return Err(Error::OffsetLengthMismatch {
                     offset_len: offset.len(),
-                    n_samples: x.nrows(),
+                    n_samples: x.nsamples(),
                 });
             }
         }
 
         let problem = self.setup_problem(x, target);
         let solver = self.setup_solver();
-        let init_params = self.setup_init_params(x.ncols());
+        let init_params = self.setup_init_params(x.nfeatures());
         let result = self.run_solver(problem, solver, init_params)?;
 
         let params = result
             .state
             .best_param
-            .unwrap_or(self.setup_init_params(x.ncols()));
-        let (w, intercept) = convert_params(x.ncols(), params.as_array());
+            .unwrap_or(self.setup_init_params(x.nfeatures()));
+        let (w, intercept) = convert_params(x.nfeatures(), params.as_array());
         Ok(FittedLogisticRegression::new(
             *intercept.view().into_scalar(),
             w.to_owned(),
@@ -261,13 +261,13 @@ impl<C: Ord + Clone, F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = C>>
     }
 }
 
-impl<C: Ord + Clone, F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = C>>
-    Fit<ArrayBase<D, Ix2>, T, Error> for ValidMultiLogisticRegression<F>
+impl<C: Ord + Clone, F: Float, X: DesignMatrix<F>, T: AsSingleTargets<Elem = C>> Fit<X, T, Error>
+    for ValidMultiLogisticRegression<F>
 {
     type Object = MultiFittedLogisticRegression<F, C>;
 
-    /// Given a 2-dimensional feature matrix array `x` with shape
-    /// (n_samples, n_features) and an array of target classes to predict,
+    /// Given a 2-dimensional feature matrix `x` with shape (n_samples, n_features), either a
+    /// dense `ndarray` array or a sparse `sprs` matrix, and an array of target classes to predict,
     /// create a `MultiFittedLogisticRegression` object which allows making
     /// predictions. The target classes can have any number of discrete values.
     ///
@@ -276,20 +276,20 @@ impl<C: Ord + Clone, F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = C>>
     /// `x` has rows, or if other parameters (gradient_tolerance, alpha) have
     /// been set to inalid values. The input features are also strongly recommended to be
     /// normalized to ensure numerical stability.
-    fn fit(&self, dataset: &DatasetBase<ArrayBase<D, Ix2>, T>) -> Result<Self::Object> {
+    fn fit(&self, dataset: &DatasetBase<X, T>) -> Result<Self::Object> {
         let (x, y) = (dataset.records(), dataset.targets());
         let (classes, target) = label_classes_multi(y)?;
         self.validate_data(x, &target)?;
         let problem = self.setup_problem(x, target);
         let solver = self.setup_solver();
-        let init_params = self.setup_init_params((x.ncols(), classes.len()));
+        let init_params = self.setup_init_params((x.nfeatures(), classes.len()));
         let result = self.run_solver(problem, solver, init_params)?;
 
         let params = result
             .state
             .best_param
-            .unwrap_or(self.setup_init_params((x.ncols(), classes.len())));
-        let (w, intercept) = convert_params(x.ncols(), params.as_array());
+            .unwrap_or(self.setup_init_params((x.nfeatures(), classes.len())));
+        let (w, intercept) = convert_params(x.nfeatures(), params.as_array());
         Ok(MultiFittedLogisticRegression::new(
             intercept.to_owned(),
             w.to_owned(),
@@ -417,51 +417,73 @@ fn convert_params<F: Float, D: Dimension + RemoveAxis>(
     }
 }
 
-/// The logistic function
-fn logistic<F: linfa::Float>(x: F) -> F {
-    F::one() / (F::one() + (-x).exp())
+/// Replaces every element of `x` by its exponential.
+fn exp_in_place<F: linfa::Float>(x: &mut [F]) {
+    for v in x {
+        *v = v.exp();
+    }
 }
 
-/// A numerically stable version of the log of the logistic function.
+/// Replaces every element of `x` by its logistic function, `1 / (1 + exp(-x))`.
+fn sigmoid_in_place<F: linfa::Float>(x: &mut [F]) {
+    for v in x {
+        *v = F::one() / (F::one() + (-*v).exp());
+    }
+}
+
+/// Replaces every element of `x` by the log of its logistic function, in a numerically stable
+/// way.
 ///
 /// Taken from scikit-learn
 /// https://github.com/scikit-learn/scikit-learn/blob/0.23.1/sklearn/utils/_logistic_sigmoid.pyx
 ///
 /// See the blog post describing this implementation:
 /// http://fa.bianp.net/blog/2013/numerical-optimizers-for-logistic-regression/
-fn log_logistic<F: linfa::Float>(x: F) -> F {
-    if x > F::zero() {
-        -(F::one() + (-x).exp()).ln()
-    } else {
-        x - (F::one() + x.exp()).ln()
+fn log_sigmoid_in_place<F: linfa::Float>(x: &mut [F]) {
+    for v in x {
+        *v = if *v > F::zero() {
+            -(F::one() + (-*v).exp()).ln()
+        } else {
+            *v - (F::one() + v.exp()).ln()
+        };
     }
 }
 
-/// Finds the log of the sum of exponents across a specific axis in a numerically stable way. More
-/// specifically, computes `ln(exp(x1) + exp(x2) + exp(e3) + ...)` across an axis.
-///
-/// Based off this implementation: https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.logsumexp.html
-fn log_sum_exp<F: linfa::Float, A: Data<Elem = F>>(
-    m: &ArrayBase<A, Ix2>,
-    axis: Axis,
-) -> Array<F, Ix1> {
-    // Find max value of the array
-    let max = m.iter().copied().reduce(F::max).unwrap();
-    // Computes `max + ln(exp(x1-max) + exp(x2-max) + exp(x3-max) + ...)`, which is equal to the
-    // log_sum_exp formula
-    let reduced = m.fold_axis(axis, F::zero(), |acc, elem| *acc + (*elem - max).exp());
-    reduced.mapv_into(|e| e.max(F::cast(1e-15)).ln() + max)
+/// The elements of an owned array, in memory order.
+fn elements_mut<F, D: Dimension>(a: &mut Array<F, D>) -> &mut [F] {
+    a.as_slice_memory_order_mut()
+        .expect("arrays built by arithmetic or `dot` are contiguous")
 }
 
-/// Computes `exp(n - max) / sum(exp(n- max))`, which is a numerically stable version of softmax
-fn softmax_inplace<F: linfa::Float, A: DataMut<Elem = F>>(v: &mut ArrayBase<A, Ix1>) {
-    let max = v.iter().copied().reduce(F::max).unwrap();
-    v.mapv_inplace(|n| (n - max).exp());
-    let sum = v.sum();
-    v.mapv_inplace(|n| n / sum);
+/// Splits `w` into parameters and intercept and computes the linear predictor
+/// `X . params + intercept (+ offset)`.
+fn linear_predictor<'a, F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    w: &'a Array1<F>,
+    offset: Option<&Array1<F>>,
+) -> (ArrayView<'a, F, Ix1>, Array1<F>) {
+    let (params, intercept) = convert_params(x.nfeatures(), w);
+    let mut z = x.dot_vec(&params) + intercept;
+    if let Some(off) = offset {
+        z += off;
+    }
+    (params, z)
 }
 
-/// Computes the logistic loss assuming the training labels $y \in {-1, 1}$
+/// The margins `y z` of the binary logistic loss, where `z = x params + intercept (+ offset)`.
+fn binary_margins<F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    y: &Array1<F>,
+    w: &Array1<F>,
+    offset: Option<&Array1<F>>,
+) -> Array1<F> {
+    let (_, mut yz) = linear_predictor(x, w, offset);
+    yz *= y;
+    yz
+}
+
+/// Computes the logistic loss assuming the training labels $y \in {-1, 1}$, from the margins
+/// `yz` of [`binary_margins`].
 ///
 /// Because the logistic function fullfills $\sigma(-z) = 1 - \sigma(z)$
 /// we can write $P(y=1|z) = \sigma(z) = \sigma(yz)$ and
@@ -470,119 +492,173 @@ fn softmax_inplace<F: linfa::Float, A: DataMut<Elem = F>>(v: &mut ArrayBase<A, I
 ///
 /// Thus, the log loss can be written as
 /// $$-\sum_{i=1}^{N} \log(\sigma(y_i z_i)) + \frac{\alpha}{2}\text{params}^T\text{params}$$
-fn logistic_loss<F: Float, A: Data<Elem = F>>(
-    x: &ArrayBase<A, Ix2>,
+fn logistic_loss_from_margins<F: Float>(
+    n_features: usize,
+    yz: &Array1<F>,
+    alpha: F,
+    w: &Array1<F>,
+) -> F {
+    let (params, _) = convert_params(n_features, w);
+    let mut log_sigmoid = yz.clone();
+    log_sigmoid_in_place(elements_mut(&mut log_sigmoid));
+    -log_sigmoid.sum() + F::cast(0.5) * alpha * params.dot(&params)
+}
+
+/// Computes the gradient of the logistic loss from the margins `yz` of [`binary_margins`].
+fn logistic_grad_from_margins<F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    y: &Array1<F>,
+    yz: Array1<F>,
+    alpha: F,
+    w: &Array1<F>,
+) -> Array1<F> {
+    let n_features = x.nfeatures();
+    let (params, _) = convert_params(n_features, w);
+    // `(σ(yz) - 1) y`, the derivative of the loss with respect to `z`.
+    let mut r = yz;
+    sigmoid_in_place(elements_mut(&mut r));
+    r -= F::one();
+    r *= y;
+    let dw = x.t_dot_vec(&r) + (&params * alpha);
+    if w.len() == n_features + 1 {
+        let mut grad = Array::zeros(w.len());
+        grad.slice_mut(s![..n_features]).assign(&dw);
+        grad[n_features] = r.sum();
+        grad
+    } else {
+        dw
+    }
+}
+
+/// Computes the logistic loss assuming the training labels $y \in {-1, 1}$.
+#[cfg(test)]
+fn logistic_loss<F: Float, X: DesignMatrix<F>>(
+    x: &X,
     y: &Array1<F>,
     alpha: F,
     w: &Array1<F>,
     offset: Option<&Array1<F>>,
 ) -> F {
-    let n_features = x.shape()[1];
-    let (params, intercept) = convert_params(n_features, w);
-    let yz = x.dot(&params.into_shape_with_order((params.len(), 1)).unwrap()) + intercept;
-    let len = yz.len();
-    let mut yz = yz.into_shape_with_order(len).unwrap();
-
-    if let Some(off) = offset {
-        yz += off;
-    }
-
-    yz *= y;
-    yz.mapv_inplace(log_logistic);
-    -yz.sum() + F::cast(0.5) * alpha * params.dot(&params)
+    let yz = binary_margins(x, y, w, offset);
+    logistic_loss_from_margins(x.nfeatures(), &yz, alpha, w)
 }
 
 /// Computes the gradient of the logistic loss function
-fn logistic_grad<F: Float, A: Data<Elem = F>>(
-    x: &ArrayBase<A, Ix2>,
+#[cfg(test)]
+fn logistic_grad<F: Float, X: DesignMatrix<F>>(
+    x: &X,
     y: &Array1<F>,
     alpha: F,
     w: &Array1<F>,
     offset: Option<&Array1<F>>,
 ) -> Array1<F> {
-    let n_features = x.shape()[1];
-    let (params, intercept) = convert_params(n_features, w);
-    let yz = x.dot(&params.into_shape_with_order((params.len(), 1)).unwrap()) + intercept;
-    let len = yz.len();
-    let mut yz = yz.into_shape_with_order(len).unwrap();
-
-    if let Some(off) = offset {
-        yz += off;
-    }
-
-    yz *= y;
-    yz.mapv_inplace(logistic);
-    yz -= F::one();
-    yz *= y;
-    if w.len() == n_features + 1 {
-        let mut grad = Array::zeros(w.len());
-        grad.slice_mut(s![..n_features])
-            .assign(&(x.t().dot(&yz) + (&params * alpha)));
-        grad[n_features] = yz.sum();
-        grad
-    } else {
-        x.t().dot(&yz) + (&params * alpha)
-    }
+    let yz = binary_margins(x, y, w, offset);
+    logistic_grad_from_margins(x, y, yz, alpha, w)
 }
 
-/// Compute the log of probabilities, which is `log(softmax(H))`, where H is `X . W + b`. Also
-/// returns `W` without the intercept.
-/// `Y` is the output (n_samples * n_classes), `X` is the input (n_samples * n_features), `W` is the
-/// params (n_features * n_classes), `b` is the intercept vector (n_classes).
-fn multi_logistic_prob_params<'a, F: Float, A: Data<Elem = F>>(
-    x: &ArrayBase<A, Ix2>,
-    w: &'a Array2<F>, // This parameter includes `W` and `b`
-) -> (Array2<F>, ArrayView2<'a, F>) {
-    let n_features = x.shape()[1];
+/// `log(softmax(H))` and `softmax(H)`, where H is `X . W + b`, with the same `exp` for both.
+/// `X` is the input (n_samples * n_features), `W` is the params (n_features * n_classes), `b` is
+/// the intercept vector (n_classes).
+///
+/// `log(softmax(H))` is `H - log(sum(exp(H)))` per row, with the log of the sum computed in a
+/// numerically stable way, `max + ln(exp(h1-max) + exp(h2-max) + ...)`. See
+/// https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.logsumexp.html
+fn multi_softmax<F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    w: &Array2<F>, // This parameter includes `W` and `b`
+) -> (Array2<F>, Array2<F>) {
+    let n_features = x.nfeatures();
     let (params, intercept) = convert_params(n_features, w);
     // Compute H
-    let h = x.dot(&params) + intercept;
-    // This computes `H - log(sum(exp(H)))`, which is equal to
-    // `log(softmax(H)) = log(exp(H) / sum(exp(H)))`
-    let log_prob = &h
-        - log_sum_exp(&h, Axis(1))
-            .into_shape_with_order((h.nrows(), 1))
-            .unwrap();
-    (log_prob, params)
+    let h = x.dot_mat(&params) + intercept;
+    // Max value of the whole array
+    let max = h.iter().copied().reduce(F::max).unwrap();
+    let mut exp = h.mapv(|v| v - max);
+    exp_in_place(elements_mut(&mut exp));
+    let sum = exp
+        .fold_axis(Axis(1), F::zero(), |acc, elem| *acc + *elem)
+        .mapv_into(|e| e.max(F::cast(1e-15)))
+        .insert_axis(Axis(1));
+    let log_prob = &h - &sum.mapv(|e| e.ln() + max);
+    let prob = exp / &sum;
+    (log_prob, prob)
 }
 
-/// Computes loss function of `-sum(Y * log(softmax(H))) + alpha/2 * norm(W)`
-fn multi_logistic_loss<F: Float, A: Data<Elem = F>>(
-    x: &ArrayBase<A, Ix2>,
+/// Computes loss function of `-sum(Y * log(softmax(H))) + alpha/2 * norm(W)` from `log(softmax(H))`
+fn multi_logistic_loss_from_log_prob<F: Float>(
+    n_features: usize,
+    log_prob: &Array2<F>,
     y: &Array2<F>,
     alpha: F,
     w: &Array2<F>,
 ) -> F {
-    let (log_prob, params) = multi_logistic_prob_params(x, w);
-    // Calculate loss
-    -elem_dot(&log_prob, y) + F::cast(0.5) * alpha * elem_dot(&params, &params)
+    let (params, _) = convert_params(n_features, w);
+    -elem_dot(log_prob, y) + F::cast(0.5) * alpha * elem_dot(&params, &params)
 }
 
-/// Computes multinomial gradients for `W` and `b` and combine them.
+/// Computes multinomial gradients for `W` and `b` from `softmax(H)` and combine them.
 /// Gradient for `W` is `Xt . (softmax(H) - Y) + alpha * W`.
 /// Gradient for `b` is `sum(softmax(H) - Y)`.
-fn multi_logistic_grad<F: Float, A: Data<Elem = F>>(
-    x: &ArrayBase<A, Ix2>,
+fn multi_logistic_grad_from_prob<F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    prob: Array2<F>,
     y: &Array2<F>,
     alpha: F,
     w: &Array2<F>,
 ) -> Array2<F> {
-    let (log_prob, params) = multi_logistic_prob_params(x, w);
-    let (n_features, n_classes) = params.dim();
+    let n_features = x.nfeatures();
+    let (params, _) = convert_params(n_features, w);
+    let n_classes = params.ncols();
     let intercept = w.nrows() > n_features;
     let mut grad = Array::zeros((n_features + intercept as usize, n_classes));
 
-    // This value is `softmax(H)`
-    let prob = log_prob.mapv_into(num_traits::Float::exp);
     let diff = prob - y;
     // Compute gradient for `W` and place it at start of the grad matrix
-    let dw = x.t().dot(&diff) + (&params * alpha);
+    let dw = x.t_dot_mat(&diff) + (&params * alpha);
     grad.slice_mut(s![..n_features, ..]).assign(&dw);
     // Compute gradient for `b` and place it at end of grad matrix
     if intercept {
         grad.row_mut(n_features).assign(&diff.sum_axis(Axis(0)));
     }
     grad
+}
+
+/// Computes loss function of `-sum(Y * log(softmax(H))) + alpha/2 * norm(W)`
+#[cfg(test)]
+fn multi_logistic_loss<F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    y: &Array2<F>,
+    alpha: F,
+    w: &Array2<F>,
+) -> F {
+    let (log_prob, _) = multi_softmax(x, w);
+    multi_logistic_loss_from_log_prob(x.nfeatures(), &log_prob, y, alpha, w)
+}
+
+/// Computes multinomial gradients for `W` and `b` and combine them.
+#[cfg(test)]
+fn multi_logistic_grad<F: Float, X: DesignMatrix<F>>(
+    x: &X,
+    y: &Array2<F>,
+    alpha: F,
+    w: &Array2<F>,
+) -> Array2<F> {
+    let (_, prob) = multi_softmax(x, w);
+    multi_logistic_grad_from_prob(x, prob, y, alpha, w)
+}
+
+/// Replaces every row of `m` by its softmax, `exp(n - max) / sum(exp(n - max))` with the row's
+/// max, a numerically stable version of softmax.
+fn softmax_rows<F: linfa::Float>(m: &mut Array2<F>) {
+    for mut row in m.rows_mut() {
+        let max = row.iter().copied().reduce(F::max).unwrap();
+        row.mapv_inplace(|n| n - max);
+    }
+    exp_in_place(elements_mut(m));
+    for mut row in m.rows_mut() {
+        let sum = row.sum();
+        row.mapv_inplace(|n| n / sum);
+    }
 }
 
 /// A fitted logistic regression which can make predictions
@@ -640,26 +716,26 @@ impl<F: Float, C: PartialOrd + Clone> FittedLogisticRegression<F, C> {
     /// Given a feature matrix, predict the probabilities that a sample
     /// should be classified as the larger of the two classes learned when the
     /// model was fitted.
-    pub fn predict_probabilities<A: Data<Elem = F>>(&self, x: &ArrayBase<A, Ix2>) -> Array1<F> {
-        let mut probs = x.dot(&self.params) + self.intercept;
-        probs.mapv_inplace(logistic);
+    pub fn predict_probabilities<X: DesignMatrix<F>>(&self, x: &X) -> Array1<F> {
+        let mut probs = x.dot_vec(&self.params) + self.intercept;
+        sigmoid_in_place(elements_mut(&mut probs));
         probs
     }
 }
 
-impl<C: PartialOrd + Clone + Default, F: Float, D: Data<Elem = F>>
-    PredictInplace<ArrayBase<D, Ix2>, Array1<C>> for FittedLogisticRegression<F, C>
+impl<C: PartialOrd + Clone + Default, F: Float, X: DesignMatrix<F>> PredictInplace<X, Array1<C>>
+    for FittedLogisticRegression<F, C>
 {
     /// Given a feature matrix, predict the classes learned when the model was
     /// fitted.
-    fn predict_inplace(&self, x: &ArrayBase<D, Ix2>, y: &mut Array1<C>) {
+    fn predict_inplace(&self, x: &X, y: &mut Array1<C>) {
         assert_eq!(
-            x.nrows(),
+            x.nsamples(),
             y.len(),
             "The number of data points must match the number of output targets."
         );
         assert_eq!(
-            x.ncols(),
+            x.nfeatures(),
             self.params.len(),
             "Number of data features must match the number of features the model was trained with."
         );
@@ -677,8 +753,8 @@ impl<C: PartialOrd + Clone + Default, F: Float, D: Data<Elem = F>>
             });
     }
 
-    fn default_target(&self, x: &ArrayBase<D, Ix2>) -> Array1<C> {
-        Array1::default(x.nrows())
+    fn default_target(&self, x: &X) -> Array1<C> {
+        Array1::default(x.nsamples())
     }
 }
 
@@ -713,18 +789,15 @@ impl<F: Float, C: PartialOrd + Clone> MultiFittedLogisticRegression<F, C> {
     }
 
     /// Return non-normalized probabilities (n_samples * n_classes)
-    fn predict_nonorm_probabilities<A: Data<Elem = F>>(&self, x: &ArrayBase<A, Ix2>) -> Array2<F> {
-        x.dot(&self.params) + &self.intercept
+    fn predict_nonorm_probabilities<X: DesignMatrix<F>>(&self, x: &X) -> Array2<F> {
+        x.dot_mat(&self.params) + &self.intercept
     }
 
     /// Return normalized probabilities for each output class. The output dimensions are (n_samples
     /// * n_classes).
-    pub fn predict_probabilities<A: Data<Elem = F>>(&self, x: &ArrayBase<A, Ix2>) -> Array2<F> {
+    pub fn predict_probabilities<X: DesignMatrix<F>>(&self, x: &X) -> Array2<F> {
         let mut probs = self.predict_nonorm_probabilities(x);
-        probs
-            .rows_mut()
-            .into_iter()
-            .for_each(|mut row| softmax_inplace(&mut row));
+        softmax_rows(&mut probs);
         probs
     }
 
@@ -734,19 +807,19 @@ impl<F: Float, C: PartialOrd + Clone> MultiFittedLogisticRegression<F, C> {
     }
 }
 
-impl<C: PartialOrd + Clone + Default, F: Float, D: Data<Elem = F>>
-    PredictInplace<ArrayBase<D, Ix2>, Array1<C>> for MultiFittedLogisticRegression<F, C>
+impl<C: PartialOrd + Clone + Default, F: Float, X: DesignMatrix<F>> PredictInplace<X, Array1<C>>
+    for MultiFittedLogisticRegression<F, C>
 {
     /// Given a feature matrix, predict the classes learned when the model was
     /// fitted.
-    fn predict_inplace(&self, x: &ArrayBase<D, Ix2>, y: &mut Array1<C>) {
+    fn predict_inplace(&self, x: &X, y: &mut Array1<C>) {
         assert_eq!(
-            x.nrows(),
+            x.nsamples(),
             y.len(),
             "The number of data points must match the number of output targets."
         );
         assert_eq!(
-            x.ncols(),
+            x.nfeatures(),
             self.params.nrows(),
             "Number of data features must match the number of features the model was trained with."
         );
@@ -758,8 +831,8 @@ impl<C: PartialOrd + Clone + Default, F: Float, D: Data<Elem = F>>
         });
     }
 
-    fn default_target(&self, x: &ArrayBase<D, Ix2>) -> Array1<C> {
-        Array1::default(x.nrows())
+    fn default_target(&self, x: &X) -> Array1<C> {
+        Array1::default(x.nsamples())
     }
 }
 
@@ -787,67 +860,129 @@ pub struct BinaryClassLabels<F, C: PartialOrd> {
 
 /// Internal representation of a logistic regression problem.
 /// This data structure exists to be handed to Argmin.
-struct LogisticRegressionProblem<'a, F: Float, A: Data<Elem = F>, D: Dimension> {
-    x: &'a ArrayBase<A, Ix2>,
+struct LogisticRegressionProblem<'a, F: Float, X: DesignMatrix<F>, D: Dimension> {
+    x: &'a X,
     target: Array<F, D>,
     alpha: F,
     offset: Option<Array1<F>>,
+    /// The parameters of the last cost evaluation, with what the gradient at the same parameters
+    /// reuses: the margins `y z` (binary) or `softmax(H)` (multinomial). The line search evaluates
+    /// the cost and then the gradient at each point it tries.
+    reuse: Reuse<F, D>,
+    /// The last gradient and its parameters: LBFGS asks again for the gradient at the point where
+    /// the line search ended, which the line search has just computed.
+    last_gradient: Reuse<F, D>,
 }
 
-type LogisticRegressionProblem1<'a, F, A> = LogisticRegressionProblem<'a, F, A, Ix1>;
-type LogisticRegressionProblem2<'a, F, A> = LogisticRegressionProblem<'a, F, A, Ix2>;
+impl<'a, F: Float, X: DesignMatrix<F>, D: Dimension> LogisticRegressionProblem<'a, F, X, D> {
+    fn new(x: &'a X, target: Array<F, D>, alpha: F, offset: Option<Array1<F>>) -> Self {
+        LogisticRegressionProblem {
+            x,
+            target,
+            alpha,
+            offset,
+            reuse: RefCell::new(None),
+            last_gradient: RefCell::new(None),
+        }
+    }
 
-impl<F: Float, A: Data<Elem = F>> CostFunction for LogisticRegressionProblem1<'_, F, A> {
+    /// What the last cost evaluation left for the gradient, if it was at `w`.
+    fn take_reusable(&self, w: &Array<F, D>) -> Option<Array<F, D>> {
+        match self.reuse.borrow_mut().take() {
+            Some((at, reusable)) if at == *w => Some(reusable),
+            _ => None,
+        }
+    }
+
+    /// The last gradient, if it was at `w`.
+    fn last_gradient(&self, w: &Array<F, D>) -> Option<Array<F, D>> {
+        match &*self.last_gradient.borrow() {
+            Some((at, grad)) if at == w => Some(grad.clone()),
+            _ => None,
+        }
+    }
+
+    /// Records the gradient at `w`.
+    fn set_last_gradient(&self, w: &Array<F, D>, grad: &Array<F, D>) {
+        *self.last_gradient.borrow_mut() = Some((w.clone(), grad.clone()));
+    }
+}
+
+/// Parameters, and what the gradient at those parameters reuses from the cost.
+type Reuse<F, D> = RefCell<Option<(Array<F, D>, Array<F, D>)>>;
+
+type LogisticRegressionProblem1<'a, F, X> = LogisticRegressionProblem<'a, F, X, Ix1>;
+type LogisticRegressionProblem2<'a, F, X> = LogisticRegressionProblem<'a, F, X, Ix2>;
+
+impl<F: Float, X: DesignMatrix<F>> CostFunction for LogisticRegressionProblem1<'_, F, X> {
     type Param = ArgminParam<F, Ix1>;
     type Output = F;
 
     /// Apply the cost function to a parameter `p`
     fn cost(&self, p: &Self::Param) -> std::result::Result<Self::Output, argmin::core::Error> {
         let w = p.as_array();
-        let cost = logistic_loss(self.x, &self.target, self.alpha, w, self.offset.as_ref());
+        let yz = binary_margins(self.x, &self.target, w, self.offset.as_ref());
+        let cost = logistic_loss_from_margins(self.x.nfeatures(), &yz, self.alpha, w);
+        *self.reuse.borrow_mut() = Some((w.clone(), yz));
         Ok(cost)
     }
 }
 
-impl<F: Float, A: Data<Elem = F>> Gradient for LogisticRegressionProblem1<'_, F, A> {
+impl<F: Float, X: DesignMatrix<F>> Gradient for LogisticRegressionProblem1<'_, F, X> {
     type Param = ArgminParam<F, Ix1>;
     type Gradient = ArgminParam<F, Ix1>;
 
     /// Compute the gradient at parameter `p`.
     fn gradient(&self, p: &Self::Param) -> std::result::Result<Self::Param, argmin::core::Error> {
         let w = p.as_array();
-        let grad = ArgminParam(logistic_grad(
-            self.x,
-            &self.target,
-            self.alpha,
-            w,
-            self.offset.as_ref(),
-        ));
-        Ok(grad)
+        if let Some(grad) = self.last_gradient(w) {
+            return Ok(ArgminParam(grad));
+        }
+        let yz = self
+            .take_reusable(w)
+            .unwrap_or_else(|| binary_margins(self.x, &self.target, w, self.offset.as_ref()));
+        let grad = logistic_grad_from_margins(self.x, &self.target, yz, self.alpha, w);
+        self.set_last_gradient(w, &grad);
+        Ok(ArgminParam(grad))
     }
 }
 
-impl<F: Float, A: Data<Elem = F>> CostFunction for LogisticRegressionProblem2<'_, F, A> {
+impl<F: Float, X: DesignMatrix<F>> CostFunction for LogisticRegressionProblem2<'_, F, X> {
     type Param = ArgminParam<F, Ix2>;
     type Output = F;
 
     /// Apply the cost function to a parameter `p`
     fn cost(&self, p: &Self::Param) -> std::result::Result<Self::Output, argmin::core::Error> {
         let w = p.as_array();
-        let cost = multi_logistic_loss(self.x, &self.target, self.alpha, w);
+        let (log_prob, prob) = multi_softmax(self.x, w);
+        let cost = multi_logistic_loss_from_log_prob(
+            self.x.nfeatures(),
+            &log_prob,
+            &self.target,
+            self.alpha,
+            w,
+        );
+        *self.reuse.borrow_mut() = Some((w.clone(), prob));
         Ok(cost)
     }
 }
 
-impl<F: Float, A: Data<Elem = F>> Gradient for LogisticRegressionProblem2<'_, F, A> {
+impl<F: Float, X: DesignMatrix<F>> Gradient for LogisticRegressionProblem2<'_, F, X> {
     type Param = ArgminParam<F, Ix2>;
     type Gradient = ArgminParam<F, Ix2>;
 
     /// Compute the gradient at parameter `p`.
     fn gradient(&self, p: &Self::Param) -> std::result::Result<Self::Param, argmin::core::Error> {
         let w = p.as_array();
-        let grad = ArgminParam(multi_logistic_grad(self.x, &self.target, self.alpha, w));
-        Ok(grad)
+        if let Some(grad) = self.last_gradient(w) {
+            return Ok(ArgminParam(grad));
+        }
+        let prob = self
+            .take_reusable(w)
+            .unwrap_or_else(|| multi_softmax(self.x, w).1);
+        let grad = multi_logistic_grad_from_prob(self.x, prob, &self.target, self.alpha, w);
+        self.set_last_gradient(w, &grad);
+        Ok(ArgminParam(grad))
     }
 }
 
@@ -855,11 +990,15 @@ trait SolvableProblem<F: Float, D: Dimension>: Gradient + Sized {
     type Solver: Solver<Self, IterStateType<F, D>>;
 }
 
-impl<F: Float, A: Data<Elem = F>> SolvableProblem<F, Ix1> for LogisticRegressionProblem1<'_, F, A> {
+impl<F: Float, X: DesignMatrix<F>> SolvableProblem<F, Ix1>
+    for LogisticRegressionProblem1<'_, F, X>
+{
     type Solver = LBFGSType1<F>;
 }
 
-impl<F: Float, A: Data<Elem = F>> SolvableProblem<F, Ix2> for LogisticRegressionProblem2<'_, F, A> {
+impl<F: Float, X: DesignMatrix<F>> SolvableProblem<F, Ix2>
+    for LogisticRegressionProblem2<'_, F, X>
+{
     type Solver = LBFGSType2<F>;
 }
 
@@ -871,7 +1010,9 @@ mod test {
     use super::*;
     use approx::{assert_abs_diff_eq, assert_relative_eq, AbsDiffEq};
     use linfa::prelude::*;
-    use ndarray::{array, Array2, Dim, Ix};
+    use ndarray::{array, s, Array2, Dim, Ix};
+    use rand::{Rng, SeedableRng};
+    use rand_xoshiro::Xoshiro256Plus;
 
     #[test]
     fn autotraits() {
@@ -1002,6 +1143,199 @@ mod test {
             let actual = logistic_grad(&x, &y, alpha, w, None);
             assert!(actual.abs_diff_eq(exp, 1e-8));
         }
+    }
+
+    #[test]
+    fn sparse_binary_fit_matches_dense() {
+        let x = array![
+            [0.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let y = array![1, 0, 1, 0, 0, 1];
+        let sparse_x = sprs::CsMat::csr_from_dense(x.view(), 0.0);
+
+        let dense = LogisticRegression::default()
+            .fit(&Dataset::new(x.clone(), y.clone()))
+            .unwrap();
+        let sparse = LogisticRegression::default()
+            .fit(&DatasetBase::new(sparse_x.clone(), y))
+            .unwrap();
+
+        assert_abs_diff_eq!(dense.params(), sparse.params(), epsilon = 1e-6);
+        assert_abs_diff_eq!(dense.intercept(), sparse.intercept(), epsilon = 1e-6);
+        assert_eq!(dense.predict(&x), sparse.predict(&sparse_x));
+    }
+
+    #[test]
+    fn sparse_multi_fit_matches_dense() {
+        let x = array![
+            [0.0, 2.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let y = array![1, 0, 1, 2, 0, 2, 2];
+        // CSC storage, so the transposed products run through the CSR kernel and vice versa.
+        let sparse_x = sprs::CsMat::csc_from_dense(x.view(), 0.0);
+
+        let dense = MultiLogisticRegression::default()
+            .fit(&Dataset::new(x.clone(), y.clone()))
+            .unwrap();
+        let sparse = MultiLogisticRegression::default()
+            .fit(&DatasetBase::new(sparse_x.clone(), y))
+            .unwrap();
+
+        assert_abs_diff_eq!(dense.params(), sparse.params(), epsilon = 1e-6);
+        assert_abs_diff_eq!(dense.intercept(), sparse.intercept(), epsilon = 1e-6);
+        assert_eq!(dense.predict(&x), sparse.predict(&sparse_x));
+        assert!(sparse.predict_probabilities(&sparse_x).is_standard_layout());
+        let predicted = sparse.predict(sparse_x);
+        assert_eq!(predicted.targets(), dense.predict(&x));
+    }
+
+    #[test]
+    fn sparse_view_fit_matches_dense() {
+        let x = array![
+            [0.0, 2.0],
+            [1.0, 0.0],
+            [0.0, 3.0],
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.0]
+        ];
+        let y = array![1, 0, 1, 0, 0, 1];
+        let sparse_x = sprs::CsMat::csr_from_dense(x.view(), 0.0);
+
+        let dense = LogisticRegression::default()
+            .fit(&Dataset::new(x.clone(), y.clone()))
+            .unwrap();
+        let sparse = LogisticRegression::default()
+            .fit(&DatasetBase::new(sparse_x.view(), y))
+            .unwrap();
+
+        assert_abs_diff_eq!(dense.params(), sparse.params(), epsilon = 1e-6);
+        assert_abs_diff_eq!(dense.intercept(), sparse.intercept(), epsilon = 1e-6);
+    }
+
+    #[test]
+    fn sparse_rejects_non_finite_values() {
+        // Build the matrix directly: `csr_from_dense` would silently drop a NaN.
+        let sparse_x = sprs::CsMat::new(
+            (3, 2),
+            vec![0, 1, 2, 3],
+            vec![0, 1, 0],
+            vec![1.0, f64::NAN, 2.0],
+        );
+        let y = array![0, 1, 0];
+        let res = LogisticRegression::default().fit(&DatasetBase::new(sparse_x, y));
+        assert!(matches!(res, Err(Error::InvalidValues)));
+    }
+
+    #[test]
+    fn sparse_view_predict_matches_dense() {
+        let x = array![[-1.0, 0.0], [0.0, 0.0], [0.0, 0.5], [1.0, 0.0]];
+        let y = array![0, 0, 1, 1];
+        let model = LogisticRegression::default()
+            .fit(&Dataset::new(x.clone(), y))
+            .unwrap();
+
+        let sparse_x = sprs::CsMat::csc_from_dense(x.view(), 0.0);
+        let view = sparse_x.view();
+        assert_abs_diff_eq!(
+            model.predict_probabilities(&x),
+            model.predict_probabilities(&view),
+            epsilon = 1e-12
+        );
+        assert_eq!(model.predict(&x), model.predict(&view));
+    }
+
+    #[test]
+    fn sparse_products_accept_strided_vectors() {
+        let x = sprs::CsMat::csr_from_dense(array![[1.0, 0.0, 2.0], [0.0, 3.0, 0.0]].view(), 0.0);
+        let v = array![1.0, 0.0, 2.0, 0.0, 3.0];
+        let u = array![4.0, 0.0, 5.0];
+        assert_eq!(x.dot_vec(&v.slice(s![..;2])), array![7.0, 6.0]);
+        assert_eq!(x.t_dot_vec(&u.slice(s![..;2])), array![4.0, 15.0, 8.0]);
+    }
+
+    #[test]
+    fn sparse_products_match_dense_with_many_columns() {
+        // `sprs` returns row-major output from 8 columns on.
+        let x = array![[1.0, 0.0, 2.0], [0.0, 3.0, 0.0]];
+        let sparse_x = sprs::CsMat::csr_from_dense(x.view(), 0.0);
+        let m = Array2::from_shape_fn((3, 8), |(i, j)| (i + j) as f64);
+        let xm = x.dot(&m);
+        assert_eq!(sparse_x.dot_mat(&m), xm);
+        assert_eq!(sparse_x.t_dot_mat(&xm), x.t().dot(&xm));
+    }
+
+    /// Random design matrix with about 30% nonzero entries and random labels.
+    fn random_problem<F: crate::float::Float>(
+        seed: u64,
+        n_classes: usize,
+    ) -> (Array2<F>, Array1<usize>) {
+        let mut rng = Xoshiro256Plus::seed_from_u64(seed);
+        let x = Array2::from_shape_fn((40, 8), |_| {
+            if rng.gen_bool(0.3) {
+                F::from_f64(rng.gen_range(-2.0..2.0)).unwrap()
+            } else {
+                F::zero()
+            }
+        });
+        let y = Array1::from_shape_fn(40, |_| rng.gen_range(0..n_classes));
+        (x, y)
+    }
+
+    fn check_sparse_fit_matches_dense<F: crate::float::Float + AbsDiffEq<Epsilon = F>>(epsilon: F) {
+        let (x, y) = random_problem::<F>(1, 2);
+        let sparse_x = sprs::CsMat::csr_from_dense(x.view(), F::zero());
+        let offset = Array1::from_shape_fn(x.nrows(), |i| F::from_usize(i % 3).unwrap() - F::one());
+        let warm_start = Array1::from_elem(x.ncols() + 1, F::from_f64(0.5).unwrap());
+        for params in [
+            LogisticRegression::default(),
+            LogisticRegression::default().with_intercept(false),
+            LogisticRegression::default().offset(offset),
+            LogisticRegression::default().initial_params(warm_start),
+        ] {
+            let dense = params.fit(&Dataset::new(x.clone(), y.clone())).unwrap();
+            let sparse = params
+                .fit(&DatasetBase::new(sparse_x.view(), y.clone()))
+                .unwrap();
+            assert_abs_diff_eq!(dense.params(), sparse.params(), epsilon = epsilon);
+            assert_abs_diff_eq!(dense.intercept(), sparse.intercept(), epsilon = epsilon);
+        }
+
+        let (x, y) = random_problem::<F>(2, 3);
+        let sparse_x = sprs::CsMat::csc_from_dense(x.view(), F::zero());
+        for params in [
+            MultiLogisticRegression::default(),
+            MultiLogisticRegression::default().with_intercept(false),
+        ] {
+            let dense = params.fit(&Dataset::new(x.clone(), y.clone())).unwrap();
+            let sparse = params
+                .fit(&DatasetBase::new(sparse_x.view(), y.clone()))
+                .unwrap();
+            assert_abs_diff_eq!(dense.params(), sparse.params(), epsilon = epsilon);
+            assert_abs_diff_eq!(dense.intercept(), sparse.intercept(), epsilon = epsilon);
+        }
+    }
+
+    #[test]
+    fn sparse_fit_matches_dense_f32() {
+        // In f32 the solver stops ~5e-4 from the optimum, and where depends on rounding.
+        check_sparse_fit_matches_dense::<f32>(2e-3);
+    }
+
+    #[test]
+    fn sparse_fit_matches_dense_f64() {
+        check_sparse_fit_matches_dense::<f64>(1e-9);
     }
 
     #[test]
@@ -1202,17 +1536,73 @@ mod test {
         );
     }
 
+    /// The gradient reuses what the cost computed, and the last gradient, only at the same
+    /// parameters: in any order of calls, every gradient equals one computed from scratch.
+    #[test]
+    fn test_problem_reuses_only_at_same_params() {
+        let x = array![
+            [0.5, -1.0],
+            [1.5, 0.2],
+            [-0.3, 0.8],
+            [2.0, -0.7],
+            [-1.2, -0.4]
+        ];
+        let w1 = array![0.3, -0.2, 0.1];
+        let w2 = array![-0.4, 0.6, -0.2];
+
+        let y = array![1.0, -1.0, 1.0, 1.0, -1.0];
+        let fresh = |w: &Array1<f64>| logistic_grad(&x, &y, 0.5, w, None);
+        let problem = LogisticRegressionProblem::new(&x, y.clone(), 0.5, None);
+        let (p1, p2) = (ArgminParam(w1.clone()), ArgminParam(w2.clone()));
+        assert_eq!(
+            problem.cost(&p1).unwrap(),
+            logistic_loss(&x, &y, 0.5, &w1, None)
+        );
+        assert_eq!(problem.gradient(&p2).unwrap().0, fresh(&w2));
+        assert_eq!(problem.gradient(&p1).unwrap().0, fresh(&w1));
+        problem.cost(&p2).unwrap();
+        assert_eq!(problem.gradient(&p2).unwrap().0, fresh(&w2));
+        assert_eq!(problem.gradient(&p2).unwrap().0, fresh(&w2));
+        assert_eq!(problem.gradient(&p1).unwrap().0, fresh(&w1));
+
+        let y = array![
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0]
+        ];
+        let w1 = array![[0.3, -0.2, 0.1], [0.5, 0.0, -0.5], [0.1, 0.2, 0.3]];
+        let w2 = &w1 * -2.0;
+        let fresh = |w: &Array2<f64>| multi_logistic_grad(&x, &y, 0.5, w);
+        let problem = LogisticRegressionProblem::new(&x, y.clone(), 0.5, None);
+        let (p1, p2) = (ArgminParam(w1.clone()), ArgminParam(w2.clone()));
+        assert_eq!(
+            problem.cost(&p1).unwrap(),
+            multi_logistic_loss(&x, &y, 0.5, &w1)
+        );
+        assert_eq!(problem.gradient(&p2).unwrap().0, fresh(&w2));
+        assert_eq!(problem.gradient(&p1).unwrap().0, fresh(&w1));
+        problem.cost(&p2).unwrap();
+        assert_eq!(problem.gradient(&p2).unwrap().0, fresh(&w2));
+        assert_eq!(problem.gradient(&p2).unwrap().0, fresh(&w2));
+        assert_eq!(problem.gradient(&p1).unwrap().0, fresh(&w1));
+    }
+
     #[test]
     fn test_log_sum_exp() {
         let data = array![[3.3, 0.4, -2.1], [0.4, 2.2, -0.1], [1., 0., -1.]];
-        let out = log_sum_exp(&data, Axis(1));
+        // With `X = I` and no intercept, `H` is `data` and `H - log(softmax(H))` its log-sum-exp.
+        let (log_prob, _) = multi_softmax(&Array2::eye(3), &data);
+        let out = (&data - &log_prob).column(0).to_owned();
         assert_abs_diff_eq!(out, array![3.35783, 2.43551, 1.40761], epsilon = 1e-5);
     }
 
     #[test]
     fn test_softmax() {
-        let mut data = array![3.3, 5.5, 0.1, -4.4, 8.0];
-        softmax_inplace(&mut data);
+        let mut data = array![[3.3, 5.5, 0.1, -4.4, 8.0]];
+        softmax_rows(&mut data);
+        let data = data.row(0);
         assert_relative_eq!(
             data,
             array![0.0083324, 0.075200047, 0.000339647, 0.000003773, 0.91612413],
@@ -1248,7 +1638,8 @@ mod test {
         let alpha = 0.6;
 
         {
-            let (log_prob, w) = multi_logistic_prob_params(&x, &params1);
+            let (log_prob, _) = multi_softmax(&x, &params1);
+            let (w, _) = convert_params(x.ncols(), &params1);
             assert_abs_diff_eq!(
                 log_prob,
                 array![
@@ -1278,7 +1669,8 @@ mod test {
         }
 
         {
-            let (log_prob, w) = multi_logistic_prob_params(&x, &params2);
+            let (log_prob, _) = multi_softmax(&x, &params2);
+            let (w, _) = convert_params(x.ncols(), &params2);
             assert_abs_diff_eq!(
                 log_prob,
                 array![

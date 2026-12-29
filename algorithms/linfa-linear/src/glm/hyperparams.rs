@@ -111,7 +111,8 @@ impl<F: Float> TweedieRegressorParams<F> {
         self
     }
 
-    /// Stopping criterion for the LBFGS solver
+    /// Stopping criterion for the L-BFGS solver: fitting stops when the L2 norm of the gradient
+    /// of the objective, which is averaged over the samples, is below `tol`.
     pub fn tol(mut self, tol: F) -> Self {
         self.0.tol = tol;
         self
