@@ -7,12 +7,12 @@ use linfa::{
     traits::{Predict, PredictInplace},
     ParamGuard,
 };
-use ndarray::{Array1, Array2, ArrayBase, ArrayView1, ArrayView2, Data, Ix1, Ix2};
+use ndarray::{Array1, Array2, ArrayBase, ArrayView1, ArrayView2, Axis, Data, Ix1, Ix2};
 use std::cmp::Ordering;
 
 use super::error::{Result, SvmError};
 use super::permutable_kernel::{PermutableKernel, PermutableKernelOneClass};
-use super::solver_smo::SolverState;
+use super::solver_smo::{SeparatingHyperplane, SolverState};
 use super::SolverParams;
 use super::{Float, Svm, SvmValidParams};
 use linfa_kernel::Kernel;
@@ -157,6 +157,22 @@ pub fn fit_nu<F: Float>(
         .collect();
     res.rho /= r;
     res.obj /= r * r;
+    match res.sep_hyperplane {
+        SeparatingHyperplane::Linear(ref mut w) => {
+            w.mapv_inplace(|v| v / r);
+        }
+        SeparatingHyperplane::WeightedCombination(ref mut sv) => {
+            *sv = dataset.select(
+                Axis(0),
+                &res.alpha
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.abs() > F::cast(100.) * F::epsilon())
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
 
     res
 }

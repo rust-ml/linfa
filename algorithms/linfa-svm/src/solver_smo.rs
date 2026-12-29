@@ -195,6 +195,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
         self.active_set.swap(i, j);
         self.kernel.swap_indices(i, j);
         self.targets.swap(i, j);
+        self.bounds.swap(i, j);
     }
 
     /// Reconstruct gradients from inactivate variables
@@ -219,7 +220,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
             for i in self.nactive()..self.ntotal() {
                 let dist_i = self.kernel.distances(i, self.nactive());
                 for j in 0..self.nactive() {
-                    if self.alpha[i].free_floating() {
+                    if self.alpha[j].free_floating() {
                         self.gradient[i] += self.alpha[j].val() * dist_i[j];
                     }
                 }
@@ -249,6 +250,8 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
 
         let old_alpha_i = self.alpha[i].val();
         let old_alpha_j = self.alpha[j].val();
+        let ui = self.alpha[i].reached_upper();
+        let uj = self.alpha[j].reached_upper();
 
         if self.targets[i] != self.targets[j] {
             let mut quad_coef = self.kernel.self_distance(i)
@@ -341,9 +344,6 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
         }
 
         // update alpha status and gradient bar
-        let ui = self.alpha[i].reached_upper();
-        let uj = self.alpha[j].reached_upper();
-
         self.alpha[i] = Alpha::from(self.alpha[i].val(), self.bound(i));
         self.alpha[j] = Alpha::from(self.alpha[j].val(), self.bound(j));
 
@@ -367,11 +367,11 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
             let dist_j = self.kernel.distances(j, self.ntotal());
             let bound_j = self.bound(j);
             if uj {
-                for k in 0..self.nactive() {
+                for k in 0..self.ntotal() {
                     self.gradient_fixed[k] -= bound_j * dist_j[k];
                 }
             } else {
-                for k in 0..self.nactive() {
+                for k in 0..self.ntotal() {
                     self.gradient_fixed[k] += bound_j * dist_j[k];
                 }
             }
@@ -608,7 +608,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
             if self.targets[i] {
                 self.gradient[i] > gmax2
             } else {
-                -self.gradient[i] > gmax1
+                self.gradient[i] > gmax1
             }
         } else {
             false
@@ -624,9 +624,9 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
             }
         } else if self.alpha[i].reached_lower() {
             if self.targets[i] {
-                self.gradient[i] > gmax2
-            } else {
                 self.gradient[i] > gmax3
+            } else {
+                self.gradient[i] > gmax2
             }
         } else {
             false
@@ -650,10 +650,11 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
         }
 
         // swap items until working set is homogeneous
-        for i in 0..self.nactive() {
+        let mut i = 0;
+        while i < self.nactive() {
             if self.should_shrunk(i, gmax1, gmax2) {
                 self.nactive -= 1;
-                // only consider items behing this one
+                // only consider items behind this one
                 while self.nactive > i {
                     if !self.should_shrunk(self.nactive(), gmax1, gmax2) {
                         self.swap(i, self.nactive());
@@ -662,6 +663,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
                     self.nactive -= 1;
                 }
             }
+            i += 1;
         }
     }
 
@@ -670,7 +672,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
         let (gmax1, gmax2, gmax3, gmax4) = (gmax1.0, gmax2.0, gmax3.0, gmax4.0);
 
         // work on all variables when 10*eps is reached
-        if !self.unshrink && F::max(gmax1 + gmax2, gmax3 + gmax4) <= self.params.eps * F::cast(10.0)
+        if !self.unshrink && F::max(gmax1 + gmax3, gmax2 + gmax4) <= self.params.eps * F::cast(10.0)
         {
             self.unshrink = true;
             self.reconstruct_gradient();
@@ -678,10 +680,11 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
         }
 
         // swap items until working set is homogeneous
-        for i in 0..self.nactive() {
+        let mut i = 0;
+        while i < self.nactive() {
             if self.should_shrunk_nu(i, gmax1, gmax2, gmax3, gmax4) {
                 self.nactive -= 1;
-                // only consider items behing this one
+                // only consider items behind this one
                 while self.nactive > i {
                     if !self.should_shrunk_nu(self.nactive(), gmax1, gmax2, gmax3, gmax4) {
                         self.swap(i, self.nactive());
@@ -690,6 +693,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
                     self.nactive -= 1;
                 }
             }
+            i += 1;
         }
     }
 
@@ -743,7 +747,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
                 if self.alpha[i].reached_upper() {
                     lb1 = F::max(lb1, self.gradient[i]);
                 } else if self.alpha[i].reached_lower() {
-                    ub1 = F::max(ub1, self.gradient[i]);
+                    ub1 = F::min(ub1, self.gradient[i]);
                 } else {
                     nfree1 += 1;
                     sum_free1 += self.gradient[i];
@@ -754,7 +758,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
                 if self.alpha[i].reached_upper() {
                     lb2 = F::max(lb2, self.gradient[i]);
                 } else if self.alpha[i].reached_lower() {
-                    ub2 = F::max(ub2, self.gradient[i]);
+                    ub2 = F::min(ub2, self.gradient[i]);
                 } else {
                     nfree2 += 1;
                     sum_free2 += self.gradient[i];
@@ -800,6 +804,7 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
             let (mut i, mut j, is_optimal) = self.select_working_set();
             if is_optimal {
                 self.reconstruct_gradient();
+                self.nactive = self.ntotal();
                 let (i2, j2, is_optimal) = self.select_working_set();
                 if is_optimal {
                     break;
@@ -843,9 +848,12 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
         };
 
         // put back the solution
-        let mut alpha: Vec<F> = (0..self.ntotal())
-            .map(|i| self.alpha[self.active_set[i]].val())
-            .collect();
+        let mut alpha: Vec<F> = vec![F::zero(); self.ntotal()];
+        let mut orig_targets: Vec<bool> = vec![true; self.ntotal()];
+        for i in 0..self.ntotal() {
+            alpha[self.active_set[i]] = self.alpha[i].val();
+            orig_targets[self.active_set[i]] = self.targets[i];
+        }
 
         // If we are solving a regresssion problem the number of alpha values
         // computed by the solver are 2*(#samples). The final weights of each sample
@@ -875,7 +883,8 @@ impl<'a, F: Float, K: 'a + Permutable<F>> SolverState<'a, F, K> {
             let mut tmp = Array1::zeros(self.dataset.len_of(Axis(1)));
 
             for (i, elm) in self.dataset.outer_iter().enumerate() {
-                tmp.scaled_add(self.target(i) * alpha[i], &elm);
+                let sign = if orig_targets[i] { F::one() } else { -F::one() };
+                tmp.scaled_add(sign * alpha[i], &elm);
             }
 
             SeparatingHyperplane::Linear(tmp)
@@ -919,6 +928,206 @@ mod tests {
         has_autotraits::<SolverState<f64, PermutableKernel<f64>>>();
         has_autotraits::<SolverParams<f64>>();
         has_autotraits::<SeparatingHyperplane<f64>>();
+    }
+
+    #[test]
+    fn test_shrinking_matches_non_shrinking() {
+        use approx::assert_abs_diff_eq;
+        use linfa::prelude::*;
+        use ndarray::{Array1, Array2};
+
+        // Linear classification with imbalanced C
+        let mut rows = Vec::new();
+        let mut ys = Vec::new();
+        for i in 0..30 {
+            rows.push(-2.0 + 0.1 * i as f64);
+            rows.push(((i % 7) as f64 - 3.0) * 0.2);
+            ys.push(i >= 15);
+        }
+        let ds = Dataset::new(
+            Array2::from_shape_vec((30, 2), rows).unwrap(),
+            Array1::from_vec(ys),
+        );
+        let no_shrink = crate::Svm::<f64, bool>::params()
+            .pos_neg_weights(10.0, 1.0)
+            .linear_kernel()
+            .shrinking(false)
+            .fit(&ds)
+            .unwrap();
+        let shrink = crate::Svm::<f64, bool>::params()
+            .pos_neg_weights(10.0, 1.0)
+            .linear_kernel()
+            .shrinking(true)
+            .fit(&ds)
+            .unwrap();
+        assert_eq!(
+            no_shrink.predict(ds.records()),
+            shrink.predict(ds.records())
+        );
+        assert_abs_diff_eq!(no_shrink.rho, shrink.rho, epsilon = 1e-4);
+
+        // Gaussian classification with imbalanced C
+        let mut r4 = Vec::new();
+        let mut y4 = Vec::new();
+        for i in 0..60 {
+            let t = i as f64 / 60.0;
+            r4.push(t * 2.0 - 1.0);
+            r4.push(((i * 17) % 13) as f64 / 13.0 - 0.5);
+            y4.push(i % 2 == 0);
+        }
+        let ds4 = Dataset::new(
+            Array2::from_shape_vec((60, 2), r4).unwrap(),
+            Array1::from_vec(y4),
+        );
+        let g_no = crate::Svm::<f64, bool>::params()
+            .pos_neg_weights(50.0, 2.0)
+            .gaussian_kernel(1.0)
+            .shrinking(false)
+            .fit(&ds4)
+            .unwrap();
+        let g_sh = crate::Svm::<f64, bool>::params()
+            .pos_neg_weights(50.0, 2.0)
+            .gaussian_kernel(1.0)
+            .shrinking(true)
+            .fit(&ds4)
+            .unwrap();
+        assert_eq!(g_no.predict(ds4.records()), g_sh.predict(ds4.records()));
+        assert!(g_sh.rho.is_finite());
+        assert_abs_diff_eq!(g_no.rho, g_sh.rho, epsilon = 1e-4);
+
+        // Nu-SVC with shrinking on separable dataset (exercises do_shrinking_nu)
+        let nu_no = crate::Svm::<f64, bool>::params()
+            .nu_weight(0.5)
+            .gaussian_kernel(1.0)
+            .shrinking(false)
+            .fit(&ds)
+            .unwrap();
+        let nu_sh = crate::Svm::<f64, bool>::params()
+            .nu_weight(0.5)
+            .gaussian_kernel(1.0)
+            .shrinking(true)
+            .fit(&ds)
+            .unwrap();
+        assert_eq!(nu_no.predict(ds.records()), nu_sh.predict(ds.records()));
+        assert!(nu_sh.rho.is_finite());
+        assert_abs_diff_eq!(nu_no.rho, nu_sh.rho, epsilon = 1e-4);
+
+        // Nu-SVC with shrinking on partially overlapping, well-conditioned dataset
+        let mut r_nu = Vec::new();
+        let mut y_nu = Vec::new();
+        for i in 0..60 {
+            let label = i >= 30;
+            let k = (i % 30) as f64;
+            let center = if label { 1.0 } else { -1.0 };
+            let spread = ((k * 0.7).sin()) * 1.1;
+            r_nu.push(center + spread);
+            r_nu.push(((i * 11) % 13) as f64 / 13.0 - 0.5);
+            y_nu.push(label);
+        }
+        let ds_nu = Dataset::new(
+            Array2::from_shape_vec((60, 2), r_nu).unwrap(),
+            Array1::from_vec(y_nu),
+        );
+        let nu2_no = crate::Svm::<f64, bool>::params()
+            .nu_weight(0.3)
+            .gaussian_kernel(1.0)
+            .shrinking(false)
+            .fit(&ds_nu)
+            .unwrap();
+        let nu2_sh = crate::Svm::<f64, bool>::params()
+            .nu_weight(0.3)
+            .gaussian_kernel(1.0)
+            .shrinking(true)
+            .fit(&ds_nu)
+            .unwrap();
+        assert_eq!(
+            nu2_no.predict(ds_nu.records()),
+            nu2_sh.predict(ds_nu.records())
+        );
+        assert!(nu2_sh.rho.is_finite());
+        assert_abs_diff_eq!(nu2_no.rho, nu2_sh.rho, epsilon = 1e-4);
+
+        // Linear SVR with shrinking
+        let targets = Array1::linspace(0.0_f64, 10.0, 50);
+        let records = targets.clone().into_shape_with_order((50, 1)).unwrap();
+        let ds_reg = Dataset::new(records, targets);
+        let svr_no = crate::Svm::<f64, f64>::params()
+            .c_svr(5.0, None)
+            .linear_kernel()
+            .shrinking(false)
+            .fit(&ds_reg)
+            .unwrap();
+        let svr_sh = crate::Svm::<f64, f64>::params()
+            .c_svr(5.0, None)
+            .linear_kernel()
+            .shrinking(true)
+            .fit(&ds_reg)
+            .unwrap();
+        assert_abs_diff_eq!(
+            svr_no.predict(ds_reg.records()),
+            svr_sh.predict(ds_reg.records()),
+            epsilon = 1e-3
+        );
+    }
+
+    #[test]
+    fn test_nu_svc_no_free_sv_finite_rho() {
+        use linfa::prelude::*;
+        use ndarray::array;
+
+        let ds = Dataset::new(
+            array![[-1.0_f64, 0.0], [-2.0, 0.0], [1.0, 0.0], [2.0, 0.0]],
+            array![false, false, true, true],
+        );
+        let model = crate::Svm::<f64, bool>::params()
+            .nu_weight(0.5)
+            .linear_kernel()
+            .fit(&ds)
+            .unwrap();
+        assert!(model.rho.is_finite());
+        assert_eq!(
+            model.predict(ds.records()),
+            array![false, false, true, true]
+        );
+
+        // Shifted dataset where rho != 0 and r != 1
+        let shifted = Dataset::new(
+            array![[10.0_f64, 0.0], [11.0, 0.0], [13.0, 0.0], [14.0, 0.0]],
+            array![false, false, true, true],
+        );
+        let shifted_model = crate::Svm::<f64, bool>::params()
+            .nu_weight(0.5)
+            .linear_kernel()
+            .fit(&shifted)
+            .unwrap();
+        assert!(shifted_model.rho.is_finite());
+        assert_eq!(
+            shifted_model.predict(shifted.records()),
+            array![false, false, true, true]
+        );
+    }
+
+    #[test]
+    fn test_rejects_non_finite_c_and_nu() {
+        use linfa::ParamGuard;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(crate::Svm::<f64, bool>::params()
+                .pos_neg_weights(bad, 1.0)
+                .check()
+                .is_err());
+            assert!(crate::Svm::<f64, bool>::params()
+                .nu_weight(bad)
+                .check()
+                .is_err());
+        }
+        assert!(crate::Svm::<f64, f64>::params()
+            .nu_svr(0.5, Some(f64::NAN))
+            .check()
+            .is_err());
+        assert!(crate::Svm::<f64, f64>::params()
+            .nu_svr(0.5, Some(f64::INFINITY))
+            .check()
+            .is_err());
     }
 }
 /*
