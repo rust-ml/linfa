@@ -266,24 +266,44 @@ where
 {
     // Compute unnormalized posterior log probability
     fn joint_log_likelihood(&self, x: ArrayView2<F>) -> HashMap<&L, Array1<F>> {
-        let mut joint_log_likelihood = HashMap::new();
+        let mut joint_log_likelihood = HashMap::with_capacity(self.class_info.len());
+        let two_pi = F::cast(2. * std::f64::consts::PI);
+        let half = F::cast(0.5);
 
         for (class, info) in self.class_info.iter() {
             let jointi = info.prior.ln();
 
-            let mut nij = info
+            let log_det = info
                 .sigma
-                .mapv(|x| F::cast(2. * std::f64::consts::PI) * x)
-                .mapv(|x| x.ln())
-                .sum();
-            nij = F::cast(-0.5) * nij;
+                .iter()
+                .fold(F::zero(), |acc, &s| acc + (two_pi * s).ln());
+            let nij = F::cast(-0.5) * log_det;
 
-            let nij = ((x.to_owned() - &info.theta).mapv(|x| x.powi(2)) / &info.sigma)
-                .sum_axis(Axis(1))
-                .mapv(|x| x * F::cast(0.5))
-                .mapv(|x| nij - x);
+            let theta = info.theta.as_slice().unwrap();
+            let sigma = info.sigma.as_slice().unwrap();
+            let mut scores = Vec::with_capacity(x.nrows());
 
-            joint_log_likelihood.insert(class, nij + jointi);
+            for row in x.rows() {
+                let sum = match row.as_slice() {
+                    Some(row_slice) => row_slice.iter().zip(theta.iter()).zip(sigma.iter()).fold(
+                        F::zero(),
+                        |acc, ((&v, &t), &s)| {
+                            let d = v - t;
+                            acc + (d * d) / s
+                        },
+                    ),
+                    None => row.iter().zip(theta.iter()).zip(sigma.iter()).fold(
+                        F::zero(),
+                        |acc, ((&v, &t), &s)| {
+                            let d = v - t;
+                            acc + (d * d) / s
+                        },
+                    ),
+                };
+                scores.push((nij - sum * half) + jointi);
+            }
+
+            joint_log_likelihood.insert(class, Array1::from_vec(scores));
         }
 
         joint_log_likelihood
@@ -465,6 +485,38 @@ mod tests {
 
         for (key, value) in jll.iter() {
             assert_abs_diff_eq!(value, expected.get(key).unwrap(), epsilon = 1e-6);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_gnb_joint_log_likelihood_strided_and_empty() -> Result<()> {
+        let x = array![
+            [-2., -1.],
+            [-1., -1.],
+            [-1., -2.],
+            [1., 1.],
+            [1., 2.],
+            [2., 1.]
+        ];
+        let y = array![1, 1, 1, 2, 2, 2];
+        let data = DatasetView::new(x.view(), y.view());
+        let model = GaussianNb::params().fit(&data)?;
+
+        use ndarray::ShapeBuilder;
+        let expected = model.joint_log_likelihood(x.view());
+        let mut x_f = ndarray::Array2::zeros(x.raw_dim().f());
+        x_f.assign(&x);
+        assert!(x_f.as_slice().is_none());
+        let actual = model.joint_log_likelihood(x_f.view());
+        assert_eq!(actual, expected);
+
+        let empty = ndarray::Array2::<f64>::zeros((0, 2));
+        let empty_jll = model.joint_log_likelihood(empty.view());
+        assert_eq!(empty_jll.len(), 2);
+        for v in empty_jll.values() {
+            assert!(v.is_empty());
         }
 
         Ok(())
