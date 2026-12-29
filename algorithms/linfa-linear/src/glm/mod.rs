@@ -569,48 +569,78 @@ mod tests {
         assert_abs_diff_eq!(glm.coef, coef, epsilon = 1e-4);
     }
 
-    /// The gradient of the objective matches finite differences of the objective, for every
-    /// distribution.
-    #[test]
-    fn test_gradient_matches_cost() {
+    /// Checks the analytical gradient against finite differences of the
+    /// objective for each supported distribution
+    fn check_gradient_matches_cost(weights: Option<&[f32]>, fit_intercept: bool) {
         let x = Array2::from_shape_fn((50, 3), |(i, j)| {
-            (((i as f64) * 12.9898 + (j as f64) * 78.233).sin() * 43758.5453).fract()
+            ((i as f64 * 12.9898 + j as f64 * 78.233).sin() * 43758.5453).fract()
         });
+
         let y = x.dot(&array![0.3, -0.2, 0.1]).mapv(|v| (v + 0.5).exp());
+
         let links = [
-            (0.0, Link::Identity),
-            (1.0, Link::Log),
+            (0., Link::Identity),
+            (1., Link::Log),
             (1.5, Link::Log),
-            (2.0, Link::Log),
-            (3.0, Link::Log),
+            (2., Link::Log),
+            (3., Link::Log),
         ];
+
         for (power, link) in links {
             let problem = TweedieProblem {
                 x: x.view(),
                 y: y.view(),
-                weights: None,
-                fit_intercept: true,
+                weights: weights.map(normalize_sample_weights::<f64>),
+                fit_intercept,
                 link: &link,
                 dist: TweedieDistribution::new(power).unwrap(),
                 alpha: 0.1,
             };
 
-            let p = array![0.4, 0.2, -0.1, 0.05];
+            let parameters = if fit_intercept {
+                array![0.4, 0.2, -0.1, 0.05]
+            } else {
+                array![0.2, -0.1, 0.05]
+            };
+
             let h = 1e-6;
-            let finite_differences = Array1::from_shape_fn(p.len(), |k| {
-                let (mut a, mut b) = (p.clone(), p.clone());
-                a[k] += h;
-                b[k] -= h;
-                (problem.cost(&a).unwrap() - problem.cost(&b).unwrap()) / (2.0 * h)
+
+            let finite_differences = Array1::from_shape_fn(parameters.len(), |k| {
+                let mut upper = parameters.clone();
+                let mut lower = parameters.clone();
+
+                upper[k] += h;
+                lower[k] -= h;
+
+                (problem.cost(&upper).unwrap() - problem.cost(&lower).unwrap()) / (2.0 * h)
             });
+
             assert_abs_diff_eq!(
-                problem.gradient(&p).unwrap(),
+                problem.gradient(&parameters).unwrap(),
                 finite_differences,
                 epsilon = 1e-6
             );
         }
     }
 
+    #[test]
+    fn test_gradient_matches_cost() {
+        check_gradient_matches_cost(None, true);
+    }
+
+    #[test]
+    fn test_weighted_gradient_matches_cost() {
+        let weights = [0.0f32, 1.0, 2.0, 0.5, 3.0].repeat(10);
+
+        check_gradient_matches_cost(Some(&weights), true);
+    }
+
+    #[test]
+    fn test_weighted_gradient_matches_cost_without_intercept() {
+        let weights = [0.0f32, 1.0, 2.0, 0.5, 3.0].repeat(10);
+
+        check_gradient_matches_cost(Some(&weights), false);
+    }
     macro_rules! test_tweedie {
         ($($name:ident: { power: $power:expr, intercept: $intercept:expr, },)*) => {
             $(
