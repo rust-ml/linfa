@@ -173,10 +173,21 @@ impl<F: Float, L> ParamGuard for DecisionTreeParams<F, L> {
     type Error = Error;
 
     fn check_ref(&self) -> Result<&Self::Checked> {
-        if self.0.min_impurity_decrease < F::epsilon() {
+        if !self.0.min_impurity_decrease.is_finite() || self.0.min_impurity_decrease < F::epsilon()
+        {
             Err(Error::Parameters(format!(
                 "Minimum impurity decrease should be greater than zero, but was {}",
                 self.0.min_impurity_decrease
+            )))
+        } else if !self.0.min_weight_split.is_finite() || self.0.min_weight_split < 0.0 {
+            Err(Error::Parameters(format!(
+                "Minimum weight split should be non-negative and finite, but was {}",
+                self.0.min_weight_split
+            )))
+        } else if !self.0.min_weight_leaf.is_finite() || self.0.min_weight_leaf < 0.0 {
+            Err(Error::Parameters(format!(
+                "Minimum weight leaf should be non-negative and finite, but was {}",
+                self.0.min_weight_leaf
             )))
         } else {
             Ok(&self.0)
@@ -186,5 +197,37 @@ impl<F: Float, L> ParamGuard for DecisionTreeParams<F, L> {
     fn check(self) -> Result<Self::Checked> {
         self.check_ref()?;
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DecisionTreeParams;
+    use linfa::ParamGuard;
+
+    #[test]
+    fn rejects_invalid_hyperparameters() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(DecisionTreeParams::<f64, usize>::new()
+                .min_impurity_decrease(bad)
+                .check()
+                .is_err());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert!(DecisionTreeParams::<f64, usize>::new()
+                .min_weight_split(bad)
+                .check()
+                .is_err());
+            assert!(DecisionTreeParams::<f64, usize>::new()
+                .min_weight_leaf(bad)
+                .check()
+                .is_err());
+        }
+        assert!(DecisionTreeParams::<f64, usize>::new().check().is_ok());
+        assert!(DecisionTreeParams::<f64, usize>::new()
+            .min_weight_split(0.0)
+            .min_weight_leaf(0.0)
+            .check()
+            .is_ok());
     }
 }
