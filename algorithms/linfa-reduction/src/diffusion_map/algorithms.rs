@@ -114,14 +114,16 @@ fn compute_diffusion_map<F: Float>(
     assert!(embedding_size < kernel.size());
 
     let d = kernel.sum().mapv(|x| x.recip());
+    let d2 = d.mapv(|x| x.powf(F::cast(0.5 + alpha)));
 
     let (vals, vecs) = if kernel.size() < 5 * embedding_size + 1 {
-        // use full eigenvalue decomposition for small problem sizes
-        let mut matrix = kernel.dot(&Array2::from_diag(&d).view());
+        // use full eigenvalue decomposition for small problem sizes on the symmetric
+        // operator D^(-1/2 - alpha) K D^(-1/2 - alpha), matching the lobpcg branch
+        let mut matrix = kernel.dot(&Array2::from_diag(&d2).view());
         matrix
-            .columns_mut()
+            .rows_mut()
             .into_iter()
-            .zip(d.iter())
+            .zip(d2.iter())
             .for_each(|(mut a, b)| a *= *b);
 
         let matrix = matrix.with_lapack();
@@ -141,7 +143,6 @@ fn compute_diffusion_map<F: Float>(
             vecs.slice_move(s![.., 1..=embedding_size]),
         )
     } else {
-        let d2 = d.mapv(|x| x.powf(F::cast(0.5 + alpha)));
         // calculate truncated eigenvalue decomposition
         let x = guess
             .unwrap_or_else(|| {
@@ -205,4 +206,57 @@ fn compute_diffusion_map<F: Float>(
     }
 
     (vecs, vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DiffusionMap;
+    use approx::assert_abs_diff_eq;
+    use linfa::traits::Transformer;
+    use linfa_kernel::{Kernel, KernelMethod};
+    use ndarray::{array, Array2, Axis};
+
+    #[test]
+    fn small_kernel_eigh_matches_random_walk_operator() {
+        let pts = array![
+            [0.0_f64, 0.0],
+            [0.05, 0.0],
+            [0.1, 0.0],
+            [0.15, 0.0],
+            [0.2, 0.0],
+            [2.0, 0.0],
+            [2.5, 0.0],
+            [3.0, 0.0],
+            [3.5, 0.0],
+        ];
+        let kernel = Kernel::params()
+            .method(KernelMethod::Gaussian(1.0))
+            .transform(&pts);
+        // size = 9 < 5 * 2 + 1 = 11 -> hits the full eigh branch
+        let dm = DiffusionMap::<f64>::params(2)
+            .steps(1)
+            .transform(&kernel)
+            .unwrap();
+
+        let d_inv = kernel.sum().mapv(f64::recip);
+        let p = kernel.dot(&Array2::eye(kernel.size()).view());
+        let mut rw = p;
+        for (mut row, &di) in rw.rows_mut().into_iter().zip(d_inv.iter()) {
+            row *= di;
+        }
+
+        // For steps = 1, each embedding column satisfies P * col = lambda * col
+        // (so P * (col / lambda) = col, and lambda lies in (0, 1]).
+        for (k, &lambda) in dm.eigvals().iter().enumerate() {
+            assert!(
+                lambda > 0.0 && lambda <= 1.0 + 1e-12,
+                "unexpected eigenvalue: {}",
+                lambda
+            );
+            let col = dm.embedding().index_axis(Axis(1), k);
+            let lhs = rw.dot(&col);
+            let rhs = col.mapv(|v| v * lambda);
+            assert_abs_diff_eq!(lhs, rhs, epsilon = 1e-10);
+        }
+    }
 }
