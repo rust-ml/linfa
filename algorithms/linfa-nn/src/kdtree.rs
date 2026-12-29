@@ -73,7 +73,11 @@ impl<F: Float, D: Distance<F>> NearestNeighbourIndex<F> for KdTreeIndex<'_, F, D
         point: Point<'_, F>,
         range: F,
     ) -> Result<Vec<(Point<'_, F>, usize)>, NnError> {
-        let range = self.1.dist_to_rdist(range);
+        let range = if range < F::zero() {
+            range
+        } else {
+            self.1.dist_to_rdist(range)
+        };
         Ok(self
             .0
             .within(
@@ -119,5 +123,24 @@ impl NearestNeighbour for KdTree {
         dist_fn: D,
     ) -> Result<NearestNeighbourBox<'a, F>, BuildError> {
         KdTreeIndex::new(batch, leaf_size, dist_fn).map(|v| Box::new(v) as NearestNeighbourBox<F>)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::distance::L2Dist;
+    use ndarray::{arr1, arr2};
+
+    #[test]
+    fn negative_range() {
+        let points = arr2(&[[0.0_f64, 0.0], [0.5, 0.0], [2.0, 0.0]]);
+        let tree = KdTreeIndex::new(&points, 2, L2Dist).unwrap();
+
+        assert!(tree
+            .within_range(arr1(&[0.0, 0.0]).view(), -1.0)
+            .unwrap()
+            .is_empty());
+        assert!(tree.within_range(arr1(&[0.0]).view(), -1.0).is_err());
     }
 }

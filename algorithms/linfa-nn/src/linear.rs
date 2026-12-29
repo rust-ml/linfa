@@ -60,6 +60,8 @@ impl<F: Float, D: Distance<F>> NearestNeighbourIndex<F> for LinearSearchIndex<'_
     ) -> Result<Vec<(Point<'_, F>, usize)>, NnError> {
         if self.0.ncols() != point.len() {
             Err(NnError::WrongDimension)
+        } else if range < F::zero() {
+            Ok(Vec::new())
         } else {
             let range = self.1.dist_to_rdist(range);
             Ok(self
@@ -103,5 +105,24 @@ impl NearestNeighbour for LinearSearch {
             return Err(BuildError::EmptyLeaf);
         }
         LinearSearchIndex::new(batch, dist_fn).map(|v| Box::new(v) as NearestNeighbourBox<F>)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::distance::L2Dist;
+    use ndarray::{arr1, arr2};
+
+    #[test]
+    fn negative_range() {
+        let points = arr2(&[[0.0_f64, 0.0], [0.5, 0.0], [2.0, 0.0]]);
+        let idx = LinearSearchIndex::new(&points, L2Dist).unwrap();
+
+        assert!(idx
+            .within_range(arr1(&[0.0, 0.0]).view(), -1.0)
+            .unwrap()
+            .is_empty());
+        assert!(idx.within_range(arr1(&[0.0]).view(), -1.0).is_err());
     }
 }
