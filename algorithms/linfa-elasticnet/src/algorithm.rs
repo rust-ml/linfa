@@ -58,7 +58,7 @@ where
         let y_est = dataset.records().dot(&hyperplane) + intercept;
 
         // try to calculate the variance
-        let variance = variance_params(dataset, y_est.view());
+        let variance = variance_params(dataset, x.view(), y_est.view(), self.with_intercept());
 
         Ok(ElasticNet {
             hyperplane,
@@ -107,7 +107,7 @@ where
         let y_est = dataset.records().dot(&hyperplane) + &intercept;
 
         // try to calculate the variance
-        let variance = variance_params(dataset, y_est.view());
+        let variance = variance_params(dataset, x.view(), y_est.view(), self.with_intercept());
 
         Ok(MultiTaskElasticNet {
             hyperplane,
@@ -470,11 +470,16 @@ fn duality_gap_mtl<'a, F: Float>(
     gap
 }
 
+/// Estimate the variance of the parameters. If an intercept is used, `x` must contain the centered
+/// features.
 fn variance_params<F: Float, T: AsTargets<Elem = F>, D: Data<Elem = F>>(
     ds: &DatasetBase<ArrayBase<D, Ix2>, T>,
+    x: ArrayView2<F>,
     y_est: ArrayView<F, T::Ix>,
+    with_intercept: bool,
 ) -> Result<Array1<F>> {
-    let nfeatures = ds.nfeatures();
+    // the intercept is also an estimated parameter
+    let nparams = ds.nfeatures() + usize::from(with_intercept);
     let nsamples = ds.nsamples();
 
     let target = ds.targets().as_targets();
@@ -491,15 +496,15 @@ fn variance_params<F: Float, T: AsTargets<Elem = F>, D: Data<Elem = F>>(
     let y_est = y_est.as_targets();
 
     // check that we have enough samples
-    if nsamples < nfeatures + 1 {
+    if nsamples < nparams + 1 {
         return Err(ElasticNetError::NotEnoughSamples);
     }
 
     let var_target =
-        (&target - &y_est).mapv(|x| x * x).sum() / F::cast(ntasks * (nsamples - nfeatures));
+        (&target - &y_est).mapv(|x| x * x).sum() / F::cast(ntasks * (nsamples - nparams));
 
     // `A.t * A` always produces a symmetric matrix
-    let ds2 = ds.records().t().dot(ds.records()).with_lapack();
+    let ds2 = x.t().dot(&x).with_lapack();
     #[cfg(feature = "blas")]
     let inv_cov = ds2.invh_into();
     #[cfg(not(feature = "blas"))]
@@ -834,6 +839,28 @@ mod tests {
             }
         }
         assert_eq!(model.hyperplane().iter().filter(|c| **c == 0.).count(), 2);
+    }
+
+    #[test]
+    fn z_score_with_uncentered_features_works() {
+        let x = array![
+            [1.0, 7.0],
+            [2.0, 5.0],
+            [3.0, 6.0],
+            [4.0, 9.0],
+            [5.0, 4.0],
+            [6.0, 8.0]
+        ];
+        let y = array![1.2, 1.9, 3.2, 3.8, 5.1, 5.8];
+        let model = ElasticNet::params()
+            .penalty(0.0)
+            .tolerance(1e-12)
+            .fit(&Dataset::new(x, y))
+            .unwrap();
+
+        // Without a penalty, the Z scores are the t-statistics of ordinary least squares
+        let expected = array![21.7664701, -1.0256452];
+        assert_abs_diff_eq!(model.z_score().unwrap(), expected, epsilon = 1e-4);
     }
 
     #[test]
