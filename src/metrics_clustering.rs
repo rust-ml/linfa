@@ -1,6 +1,6 @@
 //! Common metrics for clustering
 use crate::dataset::{AsSingleTargets, DatasetBase, Label, Labels, Records};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::Float;
 use ndarray::{ArrayBase, ArrayView1, Data, Ix2};
 use std::collections::HashMap;
@@ -72,6 +72,11 @@ impl<F: Float, L: Label, D: Data<Elem = F>, T: AsSingleTargets<Elem = L> + Label
             .into_iter()
             .map(|(label, count)| (label, DistanceCount::new(count)))
             .collect();
+
+        // Empty dataset has no samples to score.
+        if labels.is_empty() {
+            return Err(Error::NotEnoughSamples);
+        }
 
         // Single label dataset, all points are in the same cluster.
         if labels.len() == 1 {
@@ -225,5 +230,16 @@ mod tests {
         let dataset: DatasetBase<_, _> = records.into();
         let score = dataset.silhouette_score().unwrap();
         assert_abs_diff_eq!(score, 1f64, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn test_silhouette_score_empty_dataset() {
+        let records = Array::zeros((0, 2));
+        let targets = Array1::<usize>::zeros(0);
+        let dataset: Dataset<f64, usize, Ix1> = (records, targets).into();
+        assert!(matches!(
+            dataset.silhouette_score(),
+            Err(crate::Error::NotEnoughSamples)
+        ));
     }
 }

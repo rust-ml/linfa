@@ -95,7 +95,7 @@ where
         } else {
             records.collapse_axis(Axis(1), self.idx);
             target_names = self.dataset.target_names.clone();
-            if self.dataset.feature_names.len() == records.len_of(Axis(1)) {
+            if self.dataset.feature_names.len() == self.dataset.nfeatures() {
                 feature_names = vec![self.dataset.feature_names[self.idx].clone()];
             } else {
                 feature_names = Vec::new();
@@ -171,5 +171,39 @@ where
         self.idx += 1;
 
         Some(DatasetBase::new(records, T::new_targets_view(targets)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Dataset;
+    use ndarray::array;
+
+    #[test]
+    fn feature_iter_preserves_feature_names() {
+        let records = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let targets = array![0, 1];
+        let dataset = Dataset::new(records, targets).with_feature_names(vec!["f0", "f1", "f2"]);
+
+        let names: Vec<Vec<String>> = dataset
+            .feature_iter()
+            .map(|view| view.feature_names().to_vec())
+            .collect();
+
+        assert_eq!(names, vec![vec!["f0"], vec!["f1"], vec!["f2"]]);
+    }
+
+    #[test]
+    fn feature_iter_without_feature_names() {
+        let records = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let targets = array![0, 1];
+        let dataset = Dataset::new(records, targets);
+
+        let names: Vec<Vec<String>> = dataset
+            .feature_iter()
+            .map(|view| view.feature_names().to_vec())
+            .collect();
+
+        assert_eq!(names, vec![Vec::<String>::new(); 3]);
     }
 }
