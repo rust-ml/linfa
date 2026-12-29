@@ -82,7 +82,7 @@ impl<F: Float, L> ParamGuard for GaussianNbParams<F, L> {
     type Error = NaiveBayesError;
 
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.var_smoothing.is_negative() {
+        if !self.0.var_smoothing.is_finite() || self.0.var_smoothing.is_negative() {
             Err(NaiveBayesError::InvalidSmoothing(
                 self.0.var_smoothing.to_f64().unwrap(),
             ))
@@ -174,7 +174,7 @@ impl<F: Float, L> ParamGuard for MultinomialNbParams<F, L> {
     type Error = NaiveBayesError;
 
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.alpha.is_negative() {
+        if !self.0.alpha.is_finite() || self.0.alpha.is_negative() {
             Err(NaiveBayesError::InvalidSmoothing(
                 self.0.alpha.to_f64().unwrap(),
             ))
@@ -275,7 +275,7 @@ impl<F: Float, L> ParamGuard for BernoulliNbParams<F, L> {
     type Error = NaiveBayesError;
 
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.alpha.is_negative() {
+        if !self.0.alpha.is_finite() || self.0.alpha.is_negative() {
             Err(NaiveBayesError::InvalidSmoothing(
                 self.0.alpha.to_f64().unwrap(),
             ))
@@ -287,5 +287,42 @@ impl<F: Float, L> ParamGuard for BernoulliNbParams<F, L> {
     fn check(self) -> Result<Self::Checked, Self::Error> {
         self.check_ref()?;
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BernoulliNbParams, GaussianNbParams, MultinomialNbParams};
+    use linfa::ParamGuard;
+
+    #[test]
+    fn test_rejects_non_finite_smoothing() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(GaussianNbParams::<f64, usize>::new()
+                .var_smoothing(bad)
+                .check()
+                .is_err());
+            assert!(MultinomialNbParams::<f64, usize>::new()
+                .alpha(bad)
+                .check()
+                .is_err());
+            assert!(BernoulliNbParams::<f64, usize>::new()
+                .alpha(bad)
+                .check()
+                .is_err());
+        }
+
+        assert!(GaussianNbParams::<f64, usize>::new()
+            .var_smoothing(0.0)
+            .check()
+            .is_ok());
+        assert!(MultinomialNbParams::<f64, usize>::new()
+            .alpha(0.0)
+            .check()
+            .is_ok());
+        assert!(BernoulliNbParams::<f64, usize>::new()
+            .alpha(0.0)
+            .check()
+            .is_ok());
     }
 }
