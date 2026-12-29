@@ -561,7 +561,7 @@ fn logistic_grad<F: Float, X: DesignMatrix<F>>(
 /// the intercept vector (n_classes).
 ///
 /// `log(softmax(H))` is `H - log(sum(exp(H)))` per row, with the log of the sum computed in a
-/// numerically stable way, `max + ln(exp(h1-max) + exp(h2-max) + ...)`. See
+/// numerically stable way using each row's max: `row_max + ln(sum(exp(h_ij - row_max)))`. See
 /// https://docs.scipy.org/doc/scipy/reference/generated/scipy.special.logsumexp.html
 fn multi_softmax<F: Float, X: DesignMatrix<F>>(
     x: &X,
@@ -571,16 +571,19 @@ fn multi_softmax<F: Float, X: DesignMatrix<F>>(
     let (params, intercept) = convert_params(n_features, w);
     // Compute H
     let h = x.dot_mat(&params) + intercept;
-    // Max value of the whole array
-    let max = h.iter().copied().reduce(F::max).unwrap();
-    let mut exp = h.mapv(|v| v - max);
+    // Subtract each row's maximum so `exp` never overflows and each row sums to at least 1.
+    let row_max = h.map_axis(Axis(1), |row| row.iter().copied().reduce(F::max).unwrap());
+    let mut exp = h.clone();
+    for (mut row, &m) in exp.rows_mut().into_iter().zip(&row_max) {
+        row.mapv_inplace(|v| v - m);
+    }
     exp_in_place(elements_mut(&mut exp));
-    let sum = exp
-        .fold_axis(Axis(1), F::zero(), |acc, elem| *acc + *elem)
-        .mapv_into(|e| e.max(F::cast(1e-15)))
-        .insert_axis(Axis(1));
-    let log_prob = &h - &sum.mapv(|e| e.ln() + max);
-    let prob = exp / &sum;
+    let sum = exp.sum_axis(Axis(1));
+    let log_sum_exp = Zip::from(&sum)
+        .and(&row_max)
+        .map_collect(|&s, &m| s.ln() + m);
+    let log_prob = h - log_sum_exp.insert_axis(Axis(1));
+    let prob = exp / sum.insert_axis(Axis(1));
     (log_prob, prob)
 }
 
@@ -1596,6 +1599,70 @@ mod test {
         let (log_prob, _) = multi_softmax(&Array2::eye(3), &data);
         let out = (&data - &log_prob).column(0).to_owned();
         assert_abs_diff_eq!(out, array![3.35783, 2.43551, 1.40761], epsilon = 1e-5);
+    }
+
+    #[test]
+    fn test_multi_softmax_wide_logit_spread() {
+        // Row 0 has a logit 100 above row 1 and 200 above row 2; a global max shift would
+        // underflow rows 1 and 2 below 1e-15 and corrupt both `prob` and `log_prob`.
+        let h_f64 = array![
+            [100.0_f64, 0.0, 0.0],
+            [0.0, 1.0, -1.0],
+            [-101.0, -100.0, -102.0]
+        ];
+        let (log_prob, prob) = multi_softmax(&Array2::eye(3), &h_f64);
+
+        for row in prob.rows() {
+            assert_abs_diff_eq!(row.sum(), 1.0, epsilon = 1e-12);
+        }
+        let expected_row1_prob =
+            array![0.24472847105479764, 0.6652409557748218, 0.09003057317038046];
+        let expected_row1_log = array![
+            -1.4076059644443804,
+            -0.40760596444438035,
+            -2.4076059644443806
+        ];
+        assert_abs_diff_eq!(prob.row(1), expected_row1_prob, epsilon = 1e-12);
+        assert_abs_diff_eq!(prob.row(2), expected_row1_prob, epsilon = 1e-12);
+        assert_abs_diff_eq!(log_prob.row(1), expected_row1_log, epsilon = 1e-12);
+        assert_abs_diff_eq!(log_prob.row(2), expected_row1_log, epsilon = 1e-12);
+
+        // Same check in f32
+        let h_f32 = h_f64.mapv(|v| v as f32);
+        let (log_prob32, prob32) = multi_softmax(&Array2::eye(3), &h_f32);
+        for row in prob32.rows() {
+            assert_abs_diff_eq!(row.sum(), 1.0_f32, epsilon = 1e-6);
+        }
+        assert_abs_diff_eq!(
+            prob32.row(1),
+            expected_row1_prob.mapv(|v| v as f32),
+            epsilon = 1e-6
+        );
+        assert_abs_diff_eq!(
+            log_prob32.row(2),
+            expected_row1_log.mapv(|v| v as f32),
+            epsilon = 1e-4
+        );
+
+        // Finite-difference check on gradient vs loss with wide logit spread
+        let x = array![[100.0_f64, 0.0], [0.0, 1.0], [0.0, -1.0]];
+        let y = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let w = array![[1.0_f64, 0.0, 0.0], [0.0, 1.0, -1.0]];
+        let alpha = 0.5;
+        let grad = multi_logistic_grad(&x, &y, alpha, &w);
+        let eps = 1e-6;
+        for i in 0..w.nrows() {
+            for j in 0..w.ncols() {
+                let mut wp = w.clone();
+                let mut wm = w.clone();
+                wp[(i, j)] += eps;
+                wm[(i, j)] -= eps;
+                let fd = (multi_logistic_loss(&x, &y, alpha, &wp)
+                    - multi_logistic_loss(&x, &y, alpha, &wm))
+                    / (2.0 * eps);
+                assert_abs_diff_eq!(grad[(i, j)], fd, epsilon = 1e-5);
+            }
+        }
     }
 
     #[test]
