@@ -407,4 +407,20 @@ mod test {
             epsilon = 1e-2
         );
     }
+
+    #[test]
+    fn rejects_zero_alpha() {
+        assert!(matches!(
+            Ftrl::params().alpha(0.0_f64).check(),
+            Err(FtrlError::InvalidAlpha(_))
+        ));
+        assert!(matches!(
+            Ftrl::params().alpha(-0.0_f64).check(),
+            Err(FtrlError::InvalidAlpha(_))
+        ));
+        assert!(matches!(
+            Ftrl::params().alpha(0.0_f32).check(),
+            Err(FtrlError::InvalidAlpha(_))
+        ));
+    }
 }
