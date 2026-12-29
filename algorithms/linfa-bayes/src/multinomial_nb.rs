@@ -179,7 +179,22 @@ where
         for (class, info) in self.class_info.iter() {
             // Combine feature log probabilities and class priors to get log-likelihood for each class
             let jointi = info.prior.ln();
-            let nij = x.dot(&info.feature_log_prob);
+            let nij = if info.feature_log_prob.iter().all(|v| v.is_finite()) {
+                x.dot(&info.feature_log_prob)
+            } else {
+                x.map_axis(ndarray::Axis(1), |row| {
+                    row.iter().zip(info.feature_log_prob.iter()).fold(
+                        F::zero(),
+                        |acc, (&x_ij, &log_p)| {
+                            if x_ij == F::zero() {
+                                acc
+                            } else {
+                                acc + x_ij * log_p
+                            }
+                        },
+                    )
+                })
+            };
             joint_log_likelihood.insert(class, nij + jointi);
         }
 
@@ -303,6 +318,24 @@ mod tests {
         for (key, value) in jll.iter() {
             assert_abs_diff_eq!(value, expected.get(key).unwrap(), epsilon = 1e-6);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_mnb_zero_alpha_no_nan_or_panic() -> Result<()> {
+        let x = array![[1.0_f64, 0.0], [2.0, 0.0], [0.0, 1.0], [0.0, 2.0]];
+        let y = array![1, 1, 2, 2];
+        let ds = Dataset::new(x.clone(), y.clone());
+
+        let model = MultinomialNb::params().alpha(0.0).fit(&ds)?;
+        let jll = model.joint_log_likelihood(x.view());
+        for values in jll.values() {
+            assert!(values.iter().all(|v| !v.is_nan()));
+        }
+
+        let pred = model.predict(&x);
+        assert_eq!(pred, y);
 
         Ok(())
     }
