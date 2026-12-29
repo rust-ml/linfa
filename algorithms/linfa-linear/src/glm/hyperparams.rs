@@ -124,9 +124,10 @@ impl<F: Float> ParamGuard for TweedieRegressorParams<F> {
     type Error = LinearError<F>;
 
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.alpha.is_sign_negative() {
+        if !self.0.alpha.is_finite() || self.0.alpha < F::zero() {
             Err(LinearError::InvalidPenalty(self.0.alpha))
-        } else if self.0.power > F::zero() && self.0.power < F::one() {
+        } else if !self.0.power.is_finite() || (self.0.power > F::zero() && self.0.power < F::one())
+        {
             Err(LinearError::InvalidTweediePower(self.0.power))
         } else {
             Ok(&self.0)
@@ -136,5 +137,38 @@ impl<F: Float> ParamGuard for TweedieRegressorParams<F> {
     fn check(self) -> Result<Self::Checked, Self::Error> {
         self.check_ref()?;
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TweedieRegressorParams;
+    use linfa::ParamGuard;
+
+    #[test]
+    fn rejects_non_finite_alpha_and_power() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(TweedieRegressorParams::<f64>::new()
+                .alpha(bad)
+                .check()
+                .is_err());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5] {
+            assert!(TweedieRegressorParams::<f64>::new()
+                .power(bad)
+                .check()
+                .is_err());
+        }
+
+        assert!(TweedieRegressorParams::<f64>::new()
+            .alpha(0.0)
+            .power(0.0)
+            .check()
+            .is_ok());
+        assert!(TweedieRegressorParams::<f64>::new()
+            .alpha(-0.0)
+            .power(1.5)
+            .check()
+            .is_ok());
     }
 }
