@@ -65,6 +65,39 @@ fn weighted_target_mean<F: Float>(targets: ArrayView1<'_, F>, weights: &[f32]) -
     weighted_mean
 }
 
+/// Represenrs normalized sample weights and the number of observations that
+/// contribute to the objective
+struct SampleWeights<F: Float> {
+    values: Array1<F>,
+    positive_count: usize,
+}
+
+/// Scales the positive weights to have a mean of one
+fn normalize_sample_weights<F: Float>(weights: &[f32]) -> SampleWeights<F> {
+    let mut total_weight = 0.0f64;
+    let mut positive_count = 0;
+
+    for &weight in weights {
+        total_weight += f64::from(weight);
+
+        if weight > 0.0 {
+            positive_count += 1;
+        }
+    }
+
+    let scale = positive_count as f64 / total_weight;
+    let values = Array1::from_iter(
+        weights
+            .iter()
+            .map(|&weight| F::cast(f64::from(weight) * scale)),
+    );
+
+    SampleWeights {
+        values,
+        positive_count,
+    }
+}
+
 impl<F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = F>>
     Fit<ArrayBase<D, Ix2>, T, LinearError<F>> for TweedieRegressorValidParams<F>
 where
@@ -119,11 +152,13 @@ where
         let problem = TweedieProblem {
             x: x.view(),
             y,
+            weights: ds.weights().map(normalize_sample_weights::<F>),
             fit_intercept: self.fit_intercept(),
             link: &link,
             dist,
             alpha: self.alpha(),
         };
+
         let linesearch = MoreThuenteLineSearch::new();
 
         // L-BFGS maintains a history of the past m updates of the
@@ -156,6 +191,7 @@ where
 struct TweedieProblem<'a, F: Float> {
     x: ArrayView2<'a, F>,
     y: ArrayView1<'a, F>,
+    weights: Option<SampleWeights<F>>,
     fit_intercept: bool,
     link: &'a Link,
     dist: TweedieDistribution<F>,
@@ -163,6 +199,27 @@ struct TweedieProblem<'a, F: Float> {
 }
 
 impl<A: Float> TweedieProblem<'_, A> {
+    /// Applies normalized sample weights to individual loss or gradient values
+    fn apply_sample_weights(values: &mut Array1<A>, weights: &SampleWeights<A>) {
+        values.zip_mut_with(&weights.values, |value, &weight| {
+            if weight == A::zero() {
+                *value = A::zero();
+            } else {
+                *value *= weight;
+            }
+        });
+    }
+
+    /// Zero-weight observations shouldn't change the regularization strength
+    fn normalization_count(&self) -> A {
+        let count = match &self.weights {
+            Some(weights) => weights.positive_count,
+            None => self.y.len(),
+        };
+
+        A::cast(count)
+    }
+
     fn ypred(&self, p: &Array1<A>) -> (Array1<A>, Array1<A>, usize) {
         let mut offset = 0;
         let mut intercept = A::from(0.0).unwrap();
@@ -200,15 +257,22 @@ impl<A: Float> CostFunction for TweedieProblem<'_, A> {
     fn cost(&self, p: &Self::Param) -> std::result::Result<Self::Output, argmin::core::Error> {
         let (ypred, _, offset) = self.ypred(p);
 
-        let dev = self.dist.deviance(self.y, ypred.view())?;
+        let deviance = match &self.weights {
+            Some(weights) => {
+                let mut contributions = self.dist.unit_deviance(self.y, ypred.view())?;
+                Self::apply_sample_weights(&mut contributions, weights);
+                contributions.sum()
+            }
+            None => self.dist.deviance(self.y, ypred.view())?,
+        };
 
         let pscaled = p
             .slice(s![offset..])
             .mapv(|x| x * A::from(self.alpha).unwrap());
 
-        let obj = A::from(0.5).unwrap() * (dev + p.slice(s![offset..]).dot(&pscaled));
+        let obj = A::from(0.5).unwrap() * (deviance + p.slice(s![offset..]).dot(&pscaled));
 
-        Ok(obj / A::cast(self.y.len()))
+        Ok(obj / self.normalization_count())
     }
 }
 
@@ -221,11 +285,20 @@ impl<A: Float> Gradient for TweedieProblem<'_, A> {
 
         let devp;
         let der = self.link.inverse_derviative(&lin_pred);
-        let temp = der * self.dist.deviance_derivative(self.y, ypred.view());
+        let mut contributions = der * self.dist.deviance_derivative(self.y, ypred.view());
+
+        if let Some(weights) = &self.weights {
+            Self::apply_sample_weights(&mut contributions, weights);
+        }
+
         if self.fit_intercept {
-            devp = concatenate![Axis(0), array![temp.sum()], temp.dot(&self.x)];
+            devp = concatenate![
+                Axis(0),
+                array![contributions.sum()],
+                contributions.dot(&self.x)
+            ];
         } else {
-            devp = temp.dot(&self.x);
+            devp = contributions.dot(&self.x);
         }
 
         let pscaled = p
@@ -238,7 +311,7 @@ impl<A: Float> Gradient for TweedieProblem<'_, A> {
         });
 
         // The gradient of the cost, divided by the number of samples as well
-        Ok(objp / A::cast(self.y.len()))
+        Ok(objp / self.normalization_count())
     }
 }
 
@@ -346,6 +419,27 @@ mod tests {
     }
 
     #[test]
+    fn test_glm_zero_weight_preserves_regularization() {
+        let original = Dataset::new(array![[-1.0f64], [1.0]], array![-2.0, 2.0]);
+
+        let weighted = Dataset::new(array![[-1.0f64], [1.0], [100.0]], array![-2.0, 2.0, 500.0])
+            .with_weights(array![1.0f32, 1.0, 0.0]);
+
+        let params = TweedieRegressor::params().power(0.0).alpha(1.0).tol(1e-8);
+
+        let original_model = params.fit(&original).unwrap();
+        let weighted_model = params.fit(&weighted).unwrap();
+
+        assert_abs_diff_eq!(weighted_model.coef, original_model.coef, epsilon = 1e-6);
+
+        assert_abs_diff_eq!(
+            weighted_model.intercept,
+            original_model.intercept,
+            epsilon = 1e-6
+        );
+    }
+
+    #[test]
     fn test_glm_rejects_negative_weights() {
         let dataset = Dataset::new(array![[0.0f64], [1.0]], array![1.0, 2.0])
             .with_weights(array![1.0f32, -0.5]);
@@ -429,6 +523,31 @@ mod tests {
         assert_abs_diff_eq!(mean, targets.mean().unwrap(), epsilon = 1e-10);
     }
 
+    #[test]
+    fn test_weighted_tweedie_cost_and_gradient() {
+        let features = array![[0.0f64], [1.0], [2.0]];
+        let targets = array![2.0, 5.0, 11.0];
+        let parameters = array![1.0, 2.0];
+
+        for weights in [[1.0f32, 3.0, 0.0], [10.0, 30.0, 0.0]] {
+            let problem = TweedieProblem {
+                x: features.view(),
+                y: targets.view(),
+                weights: Some(normalize_sample_weights(&weights)),
+                fit_intercept: true,
+                link: &Link::Identity,
+                dist: TweedieDistribution::new(0.0).unwrap(),
+                alpha: 0.75,
+            };
+
+            let cost = problem.cost(&parameters).unwrap();
+            let gradient = problem.gradient(&parameters).unwrap();
+
+            assert_abs_diff_eq!(cost, 2.375, epsilon = 1e-10);
+            assert_abs_diff_eq!(gradient, array![-1.75, -0.75], epsilon = 1e-10);
+        }
+    }
+
     /// With many samples, the first step of L-BFGS must not overflow the inverse link: the
     /// objective is scaled by the number of samples. Without that, this fit never terminates.
     #[test]
@@ -469,11 +588,13 @@ mod tests {
             let problem = TweedieProblem {
                 x: x.view(),
                 y: y.view(),
+                weights: None,
                 fit_intercept: true,
                 link: &link,
                 dist: TweedieDistribution::new(power).unwrap(),
                 alpha: 0.1,
             };
+
             let p = array![0.4, 0.2, -0.1, 0.05];
             let h = 1e-6;
             let finite_differences = Array1::from_shape_fn(p.len(), |k| {

@@ -52,7 +52,11 @@ impl<F: Float> TweedieDistribution<F> {
         ypred.mapv(|x| x.powf(self.power))
     }
 
-    fn unit_deviance(&self, y: ArrayView1<F>, ypred: ArrayView1<F>) -> Result<Array1<F>, F> {
+    pub(super) fn unit_deviance(
+        &self,
+        y: ArrayView1<F>,
+        ypred: ArrayView1<F>,
+    ) -> Result<Array1<F>, F> {
         match self.power {
             power if power.is_negative() => {
                 let mut left = y.mapv(|x| x.max(F::zero()));
