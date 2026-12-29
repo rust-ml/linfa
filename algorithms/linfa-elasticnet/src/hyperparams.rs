@@ -236,7 +236,7 @@ impl<F: Float, const MULTI_TASK: bool> ParamGuard for ElasticNetParamsBase<F, MU
 
     /// Validate the hyper parameters
     fn check_ref(&self) -> Result<&Self::Checked> {
-        if self.0.penalty.is_negative() {
+        if !self.0.penalty.is_finite() || self.0.penalty.is_negative() {
             Err(ElasticNetError::InvalidPenalty(
                 self.0.penalty.to_f32().unwrap(),
             ))
@@ -244,7 +244,7 @@ impl<F: Float, const MULTI_TASK: bool> ParamGuard for ElasticNetParamsBase<F, MU
             Err(ElasticNetError::InvalidL1Ratio(
                 self.0.l1_ratio.to_f32().unwrap(),
             ))
-        } else if self.0.tolerance.is_negative() {
+        } else if !self.0.tolerance.is_finite() || self.0.tolerance <= F::zero() {
             Err(ElasticNetError::InvalidTolerance(
                 self.0.tolerance.to_f32().unwrap(),
             ))
@@ -256,5 +256,30 @@ impl<F: Float, const MULTI_TASK: bool> ParamGuard for ElasticNetParamsBase<F, MU
     fn check(self) -> Result<Self::Checked> {
         self.check_ref()?;
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ElasticNetParams;
+    use linfa::ParamGuard;
+
+    #[test]
+    fn rejects_non_finite_penalty_and_invalid_tolerance() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(ElasticNetParams::<f64>::new().penalty(bad).check().is_err());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+            assert!(ElasticNetParams::<f64>::new()
+                .tolerance(bad)
+                .check()
+                .is_err());
+        }
+
+        assert!(ElasticNetParams::<f64>::new().penalty(0.0).check().is_ok());
+        assert!(ElasticNetParams::<f64>::new()
+            .tolerance(1e-4)
+            .check()
+            .is_ok());
     }
 }
