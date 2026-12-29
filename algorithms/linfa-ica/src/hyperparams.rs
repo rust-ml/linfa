@@ -103,8 +103,20 @@ impl<F: Float> ParamGuard for FastIcaParams<F> {
     type Error = FastIcaError;
 
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.tol < F::zero() {
+        if !self.0.tol.is_finite() || self.0.tol < F::zero() {
             Err(FastIcaError::InvalidTolerance(self.0.tol.to_f32().unwrap()))
+        } else if self.0.ncomponents == Some(0) {
+            Err(FastIcaError::InvalidValue(
+                "ncomponents must be at least 1".to_string(),
+            ))
+        } else if let GFunc::Logcosh(alpha) = self.0.gfunc {
+            if !(1.0..=2.0).contains(&alpha) {
+                Err(FastIcaError::InvalidValue(format!(
+                    "alpha must be between 1 and 2 inclusive, got {alpha}"
+                )))
+            } else {
+                Ok(&self.0)
+            }
         } else {
             Ok(&self.0)
         }
