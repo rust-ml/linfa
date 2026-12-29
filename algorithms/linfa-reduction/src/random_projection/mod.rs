@@ -84,4 +84,86 @@ mod tests {
             .fit(&dataset);
         assert!(res.is_err())
     }
+
+    #[test]
+    fn rejects_nan_eps_and_single_sample_eps() {
+        use linfa::ParamGuard;
+        use ndarray::Array2;
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.1, 1.0] {
+            assert!(GaussianRandomProjection::<f64>::params()
+                .eps(bad)
+                .check()
+                .is_err());
+            assert!(SparseRandomProjection::<f64>::params()
+                .eps(bad)
+                .check()
+                .is_err());
+        }
+
+        let ds_one = Dataset::from(array![[1.0_f64, 2.0, 3.0]]);
+        assert!(GaussianRandomProjection::<f64>::params()
+            .eps(0.5)
+            .fit(&ds_one)
+            .is_err());
+        assert!(SparseRandomProjection::<f64>::params()
+            .eps(0.5)
+            .fit(&ds_one)
+            .is_err());
+
+        let ds_empty = Dataset::from(Array2::<f64>::zeros((0, 3)));
+        assert!(GaussianRandomProjection::<f64>::params()
+            .eps(0.5)
+            .fit(&ds_empty)
+            .is_err());
+        assert!(SparseRandomProjection::<f64>::params()
+            .eps(0.5)
+            .fit(&ds_empty)
+            .is_err());
+    }
+
+    #[test]
+    fn preserves_expected_squared_norm() {
+        use linfa::traits::Transformer;
+        use ndarray::Array2;
+        use rand::SeedableRng;
+
+        let n_samples = 50usize;
+        let n_features = 200usize;
+        let target_dim = 50usize;
+        let x = Array2::from_shape_fn((n_samples, n_features), |(i, j)| {
+            ((i * 37 + j * 13) % 101) as f64 / 50.0 - 1.0
+        });
+        let ds = Dataset::from(x.clone());
+
+        let g = GaussianRandomProjection::<f64>::params_with_rng(Xoshiro256Plus::seed_from_u64(42))
+            .target_dim(target_dim)
+            .fit(&ds)
+            .unwrap();
+        let gx = g.transform(&x);
+        let g_ratio: f64 = (0..n_samples)
+            .map(|i| gx.row(i).dot(&gx.row(i)) / x.row(i).dot(&x.row(i)))
+            .sum::<f64>()
+            / n_samples as f64;
+        assert!(
+            (0.7..=1.3).contains(&g_ratio),
+            "unexpected Gaussian squared-norm ratio: {}",
+            g_ratio
+        );
+
+        let s = SparseRandomProjection::<f64>::params_with_rng(Xoshiro256Plus::seed_from_u64(42))
+            .target_dim(target_dim)
+            .fit(&ds)
+            .unwrap();
+        let sx = s.transform(&x);
+        let s_ratio: f64 = (0..n_samples)
+            .map(|i| sx.row(i).dot(&sx.row(i)) / x.row(i).dot(&x.row(i)))
+            .sum::<f64>()
+            / n_samples as f64;
+        assert!(
+            (0.7..=1.3).contains(&s_ratio),
+            "unexpected Sparse squared-norm ratio: {}",
+            s_ratio
+        );
+    }
 }

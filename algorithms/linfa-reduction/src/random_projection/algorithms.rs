@@ -42,9 +42,16 @@ where
         let n_dims = match &self.params {
             RandomProjectionParamsInner::Dimension { target_dim } => *target_dim,
             RandomProjectionParamsInner::Epsilon { eps } => {
+                if n_samples < 2 {
+                    return Err(ReductionError::NotEnoughSamples);
+                }
                 johnson_lindenstrauss_min_dim(n_samples, *eps)
             }
         };
+
+        if n_dims == 0 {
+            return Err(ReductionError::NonPositiveEmbeddingSize);
+        }
 
         if n_dims > n_features {
             return Err(ReductionError::DimensionIncrease(n_dims, n_features));
