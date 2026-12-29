@@ -107,13 +107,27 @@ impl<F: Float, O> ParamGuard for PlattParams<F, O> {
 
     fn check_ref(&self) -> Result<&Self::Checked, PlattError> {
         if self.0.maxiter == 0 {
-            Err(PlattError::MaxIterReached)
-        } else if self.0.minstep.is_negative() {
+            Err(PlattError::MaxIterZero)
+        } else if !self.0.minstep.is_finite() || self.0.minstep <= F::zero() {
             Err(PlattError::MinStepNegative(
-                self.0.minstep.to_f32().unwrap(),
+                self.0.minstep.to_f32().unwrap_or_else(|| {
+                    if self.0.minstep.is_sign_negative() {
+                        f32::NEG_INFINITY
+                    } else {
+                        f32::INFINITY
+                    }
+                }),
             ))
-        } else if self.0.sigma.is_negative() {
-            Err(PlattError::SigmaNegative(self.0.sigma.to_f32().unwrap()))
+        } else if !self.0.sigma.is_finite() || self.0.sigma <= F::zero() {
+            Err(PlattError::SigmaNegative(
+                self.0.sigma.to_f32().unwrap_or_else(|| {
+                    if self.0.sigma.is_sign_negative() {
+                        f32::NEG_INFINITY
+                    } else {
+                        f32::INFINITY
+                    }
+                }),
+            ))
         } else {
             Ok(&self.0)
         }
@@ -364,7 +378,7 @@ mod tests {
     use ndarray::{Array1, Array2};
     use rand::{rngs::SmallRng, Rng, SeedableRng};
 
-    use super::{platt_newton_method, Platt, PlattValidParams};
+    use super::{platt_newton_method, Platt, PlattError, PlattValidParams};
     use crate::{
         traits::{FitWith, Predict, PredictInplace},
         DatasetBase, Float, ParamGuard,
@@ -495,5 +509,51 @@ mod tests {
     #[should_panic]
     fn panic_sigma_negative() {
         Platt::<f32, ()>::params().sigma(-1.0).check().unwrap();
+    }
+
+    #[test]
+    fn check_maxiter_zero_returns_max_iter_zero() {
+        let err = Platt::<f64, ()>::params().maxiter(0).check().unwrap_err();
+        assert!(matches!(err, PlattError::MaxIterZero));
+    }
+
+    #[test]
+    fn check_minstep_rejects_non_positive_and_non_finite() {
+        for bad in [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -f64::MAX,
+        ] {
+            let err = Platt::<f64, ()>::params().minstep(bad).check().unwrap_err();
+            assert!(
+                matches!(err, PlattError::MinStepNegative(_)),
+                "expected MinStepNegative for {}, got {:?}",
+                bad,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn check_sigma_rejects_non_positive_and_non_finite() {
+        for bad in [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -f64::MAX,
+        ] {
+            let err = Platt::<f64, ()>::params().sigma(bad).check().unwrap_err();
+            assert!(
+                matches!(err, PlattError::SigmaNegative(_)),
+                "expected SigmaNegative for {}, got {:?}",
+                bad,
+                err
+            );
+        }
     }
 }
