@@ -43,21 +43,22 @@ where
     fn fit(&self, dataset: &DatasetBase<ArrayBase<D, Ix2>, T>) -> Result<Self::Object> {
         let target = dataset.as_single_targets();
 
-        let (intercept, y) = compute_intercept(self.with_intercept(), target);
+        let (x_mean, x) = center_columns(self.with_intercept(), dataset.records().view());
+        let (y_mean, y) = center_columns(self.with_intercept(), target);
         let (hyperplane, duality_gap, n_steps) = coordinate_descent(
-            dataset.records().view(),
+            x.view(),
             y.view(),
             self.tolerance(),
             self.max_iterations(),
             self.l1_ratio(),
             self.penalty(),
         );
-        let intercept = intercept.into_scalar();
+        let intercept = y_mean.into_scalar() - x_mean.dot(&hyperplane);
 
         let y_est = dataset.records().dot(&hyperplane) + intercept;
 
         // try to calculate the variance
-        let variance = variance_params(dataset, y_est.view());
+        let variance = variance_params(dataset, x.view(), y_est.view(), self.with_intercept());
 
         Ok(ElasticNet {
             hyperplane,
@@ -89,10 +90,11 @@ where
     /// for new feature values.
     fn fit(&self, dataset: &DatasetBase<ArrayBase<D, Ix2>, T>) -> Result<Self::Object> {
         let targets = dataset.targets().as_multi_targets();
-        let (intercept, y) = compute_intercept(self.with_intercept(), targets);
+        let (x_mean, x) = center_columns(self.with_intercept(), dataset.records().view());
+        let (y_mean, y) = center_columns(self.with_intercept(), targets);
 
         let (hyperplane, duality_gap, n_steps) = block_coordinate_descent(
-            dataset.records().view(),
+            x.view(),
             y.view(),
             self.tolerance(),
             self.max_iterations(),
@@ -100,10 +102,12 @@ where
             self.penalty(),
         );
 
+        let intercept = y_mean - x_mean.dot(&hyperplane);
+
         let y_est = dataset.records().dot(&hyperplane) + &intercept;
 
         // try to calculate the variance
-        let variance = variance_params(dataset, y_est.view());
+        let variance = variance_params(dataset, x.view(), y_est.view(), self.with_intercept());
 
         Ok(MultiTaskElasticNet {
             hyperplane,
@@ -397,7 +401,7 @@ fn block_coordinate_descent<'a, F: Float>(
 // Algorithm based off of this post: https://math.stackexchange.com/questions/2045579/deriving-block-soft-threshold-from-l-2-norm-prox-operator
 fn block_soft_thresholding<F: Float>(x: ArrayView1<F>, threshold: F) -> Array1<F> {
     let norm_x = x.dot(&x).sqrt();
-    if norm_x < threshold {
+    if norm_x <= threshold {
         return Array1::<F>::zeros(x.len());
     }
     let scale = F::one() - threshold / norm_x;
@@ -466,11 +470,16 @@ fn duality_gap_mtl<'a, F: Float>(
     gap
 }
 
+/// Estimate the variance of the parameters. If an intercept is used, `x` must contain the centered
+/// features.
 fn variance_params<F: Float, T: AsTargets<Elem = F>, D: Data<Elem = F>>(
     ds: &DatasetBase<ArrayBase<D, Ix2>, T>,
+    x: ArrayView2<F>,
     y_est: ArrayView<F, T::Ix>,
+    with_intercept: bool,
 ) -> Result<Array1<F>> {
-    let nfeatures = ds.nfeatures();
+    // the intercept is also an estimated parameter
+    let nparams = ds.nfeatures() + usize::from(with_intercept);
     let nsamples = ds.nsamples();
 
     let target = ds.targets().as_targets();
@@ -487,15 +496,15 @@ fn variance_params<F: Float, T: AsTargets<Elem = F>, D: Data<Elem = F>>(
     let y_est = y_est.as_targets();
 
     // check that we have enough samples
-    if nsamples < nfeatures + 1 {
+    if nsamples < nparams + 1 {
         return Err(ElasticNetError::NotEnoughSamples);
     }
 
     let var_target =
-        (&target - &y_est).mapv(|x| x * x).sum() / F::cast(ntasks * (nsamples - nfeatures));
+        (&target - &y_est).mapv(|x| x * x).sum() / F::cast(ntasks * (nsamples - nparams));
 
     // `A.t * A` always produces a symmetric matrix
-    let ds2 = ds.records().t().dot(ds.records()).with_lapack();
+    let ds2 = x.t().dot(&x).with_lapack();
     #[cfg(feature = "blas")]
     let inv_cov = ds2.invh_into();
     #[cfg(not(feature = "blas"))]
@@ -507,26 +516,27 @@ fn variance_params<F: Float, T: AsTargets<Elem = F>, D: Data<Elem = F>>(
     }
 }
 
-/// Compute the intercept as the mean of `y` along each column and center `y` if an intercept
-/// should be used, use 0 as intercept and leave `y` unchanged otherwise.
-/// If `y` is 2D, mean is 1D and center is 2D. If `y` is 1D, mean is a number and center is 1D.
-fn compute_intercept<F: Float, I: RemoveAxis>(
+/// Subtract the mean of each column if an intercept should be used, use 0 as the mean and leave
+/// `a` unchanged otherwise. Without the means, the optimal intercept is 0, so the solver does not
+/// need to handle it. This is only true if both the features and the targets are centered.
+/// If `a` is 2D, mean is 1D and center is 2D. If `a` is 1D, mean is a number and center is 1D.
+fn center_columns<F: Float, I: RemoveAxis>(
     with_intercept: bool,
-    y: ArrayView<F, I>,
+    a: ArrayView<F, I>,
 ) -> (Array<F, I::Smaller>, CowArray<F, I>)
 where
     I::Smaller: Dimension<Larger = I>,
 {
     if with_intercept {
-        let y_mean = y
+        let mean = a
             // Take the mean of each column (1D array counts as 1 column)
             .mean_axis(Axis(0))
             .expect("Axis 0 length of 0");
-        // Subtract y_mean from each "row" of y
-        let y_centered = &y - &y_mean.view().insert_axis(Axis(0));
-        (y_mean, y_centered.into())
+        // Subtract the mean from each "row"
+        let centered = &a - &mean.view().insert_axis(Axis(0));
+        (mean, centered.into())
     } else {
-        (Array::zeros(y.raw_dim().remove_axis(Axis(0))), y.into())
+        (Array::zeros(a.raw_dim().remove_axis(Axis(0))), a.into())
     }
 }
 
@@ -783,6 +793,116 @@ mod tests {
     }
 
     #[test]
+    fn lasso_with_uncentered_features_works() {
+        // y = 10 + 2x, the expected values are from scikit-learn
+        let dataset = Dataset::new(
+            array![[1.0], [2.0], [3.0], [4.0], [5.0]],
+            array![12.0, 14.0, 16.0, 18.0, 20.0],
+        );
+
+        let model = ElasticNet::lasso().penalty(1e-8).fit(&dataset).unwrap();
+        assert_abs_diff_eq!(model.hyperplane(), &array![2.0], epsilon = 1e-6);
+        assert_abs_diff_eq!(model.intercept(), 10.0, epsilon = 1e-6);
+
+        let model = ElasticNet::lasso().penalty(0.1).fit(&dataset).unwrap();
+        assert_abs_diff_eq!(model.hyperplane(), &array![1.95], epsilon = 1e-6);
+        assert_abs_diff_eq!(model.intercept(), 10.15, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn lasso_with_uncentered_features_is_optimal() {
+        let mut rng = Xoshiro256Plus::seed_from_u64(42);
+        let x: Array2<f64> = Array2::random_using((50, 4), Uniform::new(4., 6.), &mut rng);
+        let noise = Array1::random_using(50, Uniform::new(-0.1, 0.1), &mut rng);
+        let y = x.dot(&array![1., -2., 0., 0.]) + 3. + noise;
+
+        let penalty = 0.05_f64;
+        let model = ElasticNet::lasso()
+            .penalty(penalty)
+            .tolerance(1e-12)
+            .max_iterations(100_000)
+            .fit(&Dataset::new(x.clone(), y.clone()))
+            .unwrap();
+
+        // The derivative of the objective with respect to the intercept is zero
+        let residuals = y - model.predict(&x);
+        assert_abs_diff_eq!(residuals.mean().unwrap(), 0., epsilon = 1e-10);
+
+        // The correlation of a feature with the residuals is `penalty * sign(coefficient)`, or at
+        // most `penalty` in absolute value if the coefficient is zero
+        let correlations = x.t().dot(&residuals) / 50.;
+        for (&coefficient, &correlation) in model.hyperplane().iter().zip(&correlations) {
+            if coefficient == 0. {
+                assert!(correlation.abs() <= penalty);
+            } else {
+                assert_abs_diff_eq!(correlation, penalty * coefficient.signum(), epsilon = 1e-6);
+            }
+        }
+        assert_eq!(model.hyperplane().iter().filter(|c| **c == 0.).count(), 2);
+    }
+
+    #[test]
+    fn z_score_with_uncentered_features_works() {
+        let x = array![
+            [1.0, 7.0],
+            [2.0, 5.0],
+            [3.0, 6.0],
+            [4.0, 9.0],
+            [5.0, 4.0],
+            [6.0, 8.0]
+        ];
+        let y = array![1.2, 1.9, 3.2, 3.8, 5.1, 5.8];
+        let model = ElasticNet::params()
+            .penalty(0.0)
+            .tolerance(1e-12)
+            .fit(&Dataset::new(x, y))
+            .unwrap();
+
+        // Without a penalty, the Z scores are the t-statistics of ordinary least squares
+        let expected = array![21.7664701, -1.0256452];
+        assert_abs_diff_eq!(model.z_score().unwrap(), expected, epsilon = 1e-4);
+    }
+
+    #[test]
+    fn multitask_elasticnet_with_exact_fit_is_finite() {
+        let x = array![[1.0, 0.0], [0.0, 1.0]];
+        let y = array![[3.0, 1.0], [2.0, 2.0]];
+        let dataset = Dataset::new(x, y);
+        let model = MultiTaskElasticNet::params()
+            .penalty(0.0)
+            .fit(&dataset)
+            .unwrap();
+        assert_abs_diff_eq!(
+            model.predict(dataset.records()),
+            dataset.targets(),
+            epsilon = 1e-6
+        );
+    }
+
+    #[test]
+    fn multitask_elasticnet_does_not_depend_on_feature_offset() {
+        let x = array![[-1.0, 0.5], [0.0, -1.0], [1.0, 0.5]];
+        let y = array![[-1.0, 1.0], [0.0, -1.5], [1.0, 1.3]];
+        let offset = array![5.0, -3.0];
+        let fit = |x: Array2<f64>| {
+            MultiTaskElasticNet::params()
+                .penalty(0.1)
+                .tolerance(1e-10)
+                .fit(&Dataset::new(x, y.clone()))
+                .unwrap()
+        };
+
+        let centered = fit(x.clone());
+        let shifted = fit(&x + &offset);
+        assert_abs_diff_eq!(shifted.hyperplane(), centered.hyperplane(), epsilon = 1e-6);
+        assert_abs_diff_eq!(
+            shifted.intercept(),
+            &(centered.intercept() - &offset.dot(centered.hyperplane())),
+            epsilon = 1e-6
+        );
+    }
+
+    #[test]
     fn multitask_lasso_toy_example_works() {
         // Test MultiTaskLasso on a toy example for various values of alpha.
         // When validating this against sklearn notice that sklearn divides it
@@ -1031,9 +1151,21 @@ mod tests {
     fn elastic_net_2d_toy_example_works() {
         let dataset = Dataset::new(array![[1.0, 0.0], [0.0, 1.0]], array![3.0, 2.0]);
 
+        // Without a penalty, several models fit the two samples exactly, so only check the predictions
         let model = ElasticNet::params().penalty(0.0).fit(&dataset).unwrap();
-        assert_abs_diff_eq!(model.intercept(), 2.5);
-        assert_abs_diff_eq!(model.hyperplane(), &array![0.5, -0.5], epsilon = 0.001);
+        assert_abs_diff_eq!(
+            model.predict(dataset.records()),
+            array![3.0, 2.0],
+            epsilon = 0.001
+        );
+
+        let model = ElasticNet::params().penalty(0.1).fit(&dataset).unwrap();
+        assert_abs_diff_eq!(model.intercept(), 2.5, epsilon = 0.001);
+        assert_abs_diff_eq!(
+            model.hyperplane(),
+            &array![0.363636, -0.363636],
+            epsilon = 0.001
+        );
     }
 
     #[test]
