@@ -127,7 +127,7 @@ impl<Proj: ProjectionMethod, R: Rng + Clone> ParamGuard for RandomProjectionPara
                 }
             }
             RandomProjectionParamsInner::Epsilon { eps } => {
-                if eps <= 0. || eps >= 1. {
+                if !(eps > 0. && eps < 1.) {
                     return Err(ReductionError::InvalidPrecision);
                 }
             }

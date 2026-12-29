@@ -44,7 +44,7 @@ impl ProjectionMethod for Gaussian {
     where
         StandardNormal: Distribution<F>,
     {
-        let std_dev = F::cast(n_features).sqrt().recip();
+        let std_dev = F::cast(n_dims).sqrt().recip();
         let gaussian = Normal::new(F::zero(), std_dev)?;
 
         Ok(Array::random_using((n_features, n_dims), gaussian, rng))
@@ -68,8 +68,9 @@ impl ProjectionMethod for Sparse {
     where
         Standard: Distribution<F>,
     {
-        let scale = (n_features as f64).sqrt();
-        let p = 1f64 / scale;
+        let s = (n_features as f64).sqrt();
+        let p = 1f64 / s;
+        let scale = (s / n_dims as f64).sqrt();
         let dist = SparseDistribution::new(F::cast(scale), p);
 
         let (mut row_inds, mut col_inds, mut values) = (Vec::new(), Vec::new(), Vec::new());
