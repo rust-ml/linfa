@@ -55,10 +55,9 @@ linfa = { version = "0.9.0", path = "../..", features = ["benchmarks"] }
 criterion = "0.5"
 statrs = "0.18"
 
-# FIXME: Disabled as dataset link is broken
-# [[bench]]
-# name = "vectorizer_bench"
-# harness = false
+[[bench]]
+name = "vectorizer_bench"
+harness = false
 
 [[bench]]
 name = "linear_scaler_bench"
