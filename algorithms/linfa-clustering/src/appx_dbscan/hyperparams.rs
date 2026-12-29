@@ -75,9 +75,9 @@ impl<F: Float, N> ParamGuard for AppxDbscanParams<F, N> {
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
         if self.0.min_points <= 1 {
             Err(AppxDbscanParamsError::MinPoints)
-        } else if self.0.tolerance <= F::zero() {
+        } else if !self.0.tolerance.is_finite() || self.0.tolerance <= F::zero() {
             Err(AppxDbscanParamsError::Tolerance)
-        } else if self.0.slack <= F::zero() {
+        } else if !self.0.slack.is_finite() || self.0.slack <= F::zero() {
             Err(AppxDbscanParamsError::Slack)
         } else {
             Ok(&self.0)
@@ -119,5 +119,28 @@ impl<F: Float, N> AppxDbscanValidParams<F, N> {
     /// Nearest neighbour algorithm used for range queries
     pub fn nn_algo(&self) -> &N {
         &self.nn_algo
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppxDbscanParams, AppxDbscanParamsError};
+    use linfa::ParamGuard;
+    use linfa_nn::CommonNearestNeighbour;
+
+    #[test]
+    fn rejects_non_finite_tolerance_and_slack() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let res = AppxDbscanParams::new(2, CommonNearestNeighbour::KdTree)
+                .tolerance(bad)
+                .check();
+            assert!(matches!(res, Err(AppxDbscanParamsError::Tolerance)));
+
+            let res = AppxDbscanParams::new(2, CommonNearestNeighbour::KdTree)
+                .tolerance(1.0)
+                .slack(bad)
+                .check();
+            assert!(matches!(res, Err(AppxDbscanParamsError::Slack)));
+        }
     }
 }
