@@ -215,7 +215,7 @@ impl ParamGuard for CountVectorizerParams {
             Err(PreprocessingError::FlippedNGramBoundaries(
                 n_gram_min, n_gram_max,
             ))
-        } else if min_freq < 0. || max_freq < 0. {
+        } else if !(0.0..=1.0).contains(&min_freq) || !(0.0..=1.0).contains(&max_freq) {
             Err(PreprocessingError::InvalidDocumentFrequencies(
                 min_freq, max_freq,
             ))
@@ -233,5 +233,33 @@ impl ParamGuard for CountVectorizerParams {
     fn check(self) -> Result<Self::Checked, Self::Error> {
         self.check_ref()?;
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CountVectorizerParams;
+    use linfa::ParamGuard;
+
+    #[test]
+    fn rejects_invalid_document_frequencies() {
+        for (min_f, max_f) in [
+            (-0.1_f32, 1.0),
+            (0.0, 1.1),
+            (2.0, 5.0),
+            (f32::NAN, 1.0),
+            (0.0, f32::NAN),
+            (f32::INFINITY, 1.0),
+            (0.0, f32::NEG_INFINITY),
+        ] {
+            assert!(CountVectorizerParams::default()
+                .document_frequency(min_f, max_f)
+                .check()
+                .is_err());
+        }
+        assert!(CountVectorizerParams::default()
+            .document_frequency(0.0, 1.0)
+            .check()
+            .is_ok());
     }
 }

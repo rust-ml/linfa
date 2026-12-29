@@ -83,7 +83,9 @@ impl<F: Float> Transformer<Array2<F>, Array2<F>> for NormScaler {
         Zip::from(x.rows_mut())
             .and(&norms)
             .for_each(|mut row, &norm| {
-                row.mapv_inplace(|el| el / norm);
+                if norm != F::zero() {
+                    row.mapv_inplace(|el| el / norm);
+                }
             });
         x
     }
@@ -165,5 +167,19 @@ mod tests {
         let original_feature_names = dataset.feature_names().to_vec();
         let transformed = NormScaler::l2().transform(dataset);
         assert_eq!(original_feature_names, transformed.feature_names())
+    }
+
+    #[test]
+    fn test_zero_row_unchanged() {
+        let input = array![[0.0_f64, 0.0, 0.0], [3.0, 4.0, 0.0]];
+        for (scaler, expected_row1) in [
+            (NormScaler::l2(), array![0.6, 0.8, 0.0]),
+            (NormScaler::l1(), array![3.0 / 7.0, 4.0 / 7.0, 0.0]),
+            (NormScaler::max(), array![0.75, 1.0, 0.0]),
+        ] {
+            let out = scaler.transform(input.clone());
+            assert_abs_diff_eq!(out.row(0), array![0.0, 0.0, 0.0]);
+            assert_abs_diff_eq!(out.row(1), expected_row1, epsilon = 1e-12);
+        }
     }
 }
