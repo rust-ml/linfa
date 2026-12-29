@@ -11,7 +11,6 @@ use ndarray::{Array, Array1, Array2, ArrayBase, Axis, Data, Ix2};
 #[cfg(feature = "blas")]
 use ndarray_linalg::{eigh::Eigh, solveh::UPLO, svd::SVD};
 use ndarray_rand::{rand::SeedableRng, rand_distr::Uniform, RandomExt};
-use ndarray_stats::QuantileExt;
 use rand_xoshiro::Xoshiro256Plus;
 #[cfg(feature = "serde")]
 use serde_crate::{Deserialize, Serialize};
@@ -46,8 +45,12 @@ impl<F: Float, D: Data<Elem = F>, T> Fit<ArrayBase<D, Ix2>, T, FastIcaError>
             .ncomponents()
             .unwrap_or_else(|| nsamples.min(nfeatures));
 
-        // The number of components cannot be greater than the minimum of
-        // the number of rows and columns
+        // The number of components must be in [1, min(nsamples, nfeatures)]
+        if ncomponents == 0 {
+            return Err(FastIcaError::InvalidValue(
+                "ncomponents must be at least 1".to_string(),
+            ));
+        }
         if ncomponents > nsamples.min(nfeatures) {
             return Err(FastIcaError::InvalidValue(format!(
                 "ncomponents cannot be greater than the min({nsamples}, {nfeatures}), got {ncomponents}"
@@ -67,11 +70,16 @@ impl<F: Float, D: Data<Elem = F>, T> Fit<ArrayBase<D, Ix2>, T, FastIcaError>
         let xcentered = xcentered.with_lapack();
         let k = match xcentered.svd(true, false)? {
             (Some(u), s, _) => {
-                let s = s.mapv(F::Lapack::cast);
+                let s = s.mapv(F::cast);
+                let s_max = s.iter().copied().fold(F::zero(), F::max);
+                let s_tol = F::epsilon() * F::cast(nsamples.max(nfeatures)) * s_max;
+                let inv_s = s
+                    .mapv(|v| if v > s_tol { v.recip() } else { F::zero() })
+                    .mapv(F::Lapack::cast);
                 // This slice operation will extract the "thin" SVD component of `u` regardless of
                 // whether `.svd` returns a full or thin SVD, because the slice dimensions
                 // correspond to the thin SVD dimensions.
-                (u.slice_move(s![.., ..nsamples.min(nfeatures)]) / s)
+                (u.slice_move(s![.., ..nsamples.min(nfeatures)]) * inv_s)
                     .t()
                     .slice(s![..ncomponents, ..])
                     .to_owned()
@@ -125,16 +133,11 @@ impl<F: Float> FastIcaValidParams<F> {
 
             // `lim` let us check for convergence between the old and
             // new weight values, we want their dot-product to almost equal one
-            let lim = *wnew
+            let lim = wnew
                 .outer_iter()
                 .zip(w.outer_iter())
-                .map(|(a, b)| a.dot(&b))
-                .collect::<Array1<F>>()
-                .mapv(|x| x.abs())
-                .mapv(|x| x - F::cast(1.))
-                .mapv(|x| x.abs())
-                .max()
-                .unwrap();
+                .map(|(a, b)| (a.dot(&b).abs() - F::one()).abs())
+                .fold(F::zero(), F::max);
 
             w = wnew;
 
@@ -157,16 +160,11 @@ impl<F: Float> FastIcaValidParams<F> {
         let eig_val = eig_val.mapv(F::cast);
         let eig_vec = eig_vec.without_lapack();
 
+        let lower_bound = F::cast(1e-7);
         let tmp = &eig_vec
-            * &(eig_val.mapv(|x| x.sqrt()).mapv(|x| {
-                // We lower bound the float value at 1e-7 when taking the reciprocal
-                let lower_bound = F::cast(1e-7);
-                if x < lower_bound {
-                    return lower_bound.recip();
-                }
-                x.recip()
-            }))
-            .insert_axis(Axis(0));
+            * &eig_val
+                .mapv(|x| x.max(F::zero()).sqrt().max(lower_bound).recip())
+                .insert_axis(Axis(0));
 
         Ok(tmp.dot(&eig_vec.t()).dot(w))
     }
@@ -299,6 +297,76 @@ mod tests {
         let ica = FastIca::params().gfunc(GFunc::Logcosh(10.));
         let ica = ica.fit(&input);
         assert!(ica.is_err());
+    }
+
+    #[test]
+    fn test_param_validation_errors() {
+        let input = DatasetBase::from(array![[1.0, 2.0], [3.0, 5.0], [5.0, 7.0]]);
+        assert!(matches!(
+            FastIca::params().ncomponents(0).fit(&input),
+            Err(FastIcaError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            FastIca::params().tol(f64::NAN).fit(&input),
+            Err(FastIcaError::InvalidTolerance(_))
+        ));
+        assert!(matches!(
+            FastIca::params().tol(f64::INFINITY).fit(&input),
+            Err(FastIcaError::InvalidTolerance(_))
+        ));
+        assert!(matches!(
+            FastIca::params()
+                .max_iter(0)
+                .gfunc(GFunc::Logcosh(10.0))
+                .fit(&input),
+            Err(FastIcaError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn test_rank_deficient_and_wide_inputs_no_panic() {
+        // Constant feature column (zero singular value)
+        let constant = array![[1.0_f64, 5.0], [2.0, 5.0], [3.0, 5.0], [4.0, 5.0]];
+        let m = FastIca::params()
+            .random_state(42)
+            .fit(&DatasetBase::from(constant.view()))
+            .unwrap();
+        assert!(m.predict(&constant).iter().all(|v| v.is_finite()));
+
+        // Duplicate column (rank 1)
+        let dup = array![
+            [1.0_f64, 1.0],
+            [2.0, 2.0],
+            [3.0, 3.0],
+            [4.0, 4.0],
+            [5.0, 5.0],
+            [6.0, 6.0]
+        ];
+        let m = FastIca::params()
+            .random_state(42)
+            .fit(&DatasetBase::from(dup.view()))
+            .unwrap();
+        assert!(m.predict(&dup).iter().all(|v| v.is_finite()));
+
+        // Wide matrix (nfeatures >= nsamples) with default ncomponents
+        let wide = array![
+            [1.0_f64, 0.0, 2.0, 1.0],
+            [0.0, 1.0, 1.0, 3.0],
+            [2.0, 3.0, 0.0, 1.0],
+        ];
+        let m = FastIca::params()
+            .random_state(42)
+            .fit(&DatasetBase::from(wide.view()))
+            .unwrap();
+        assert!(m.predict(&wide).iter().all(|v| v.is_finite()));
+
+        // Single sample (all centered values are zero)
+        let single = array![[1.0_f64, 2.0, 3.0]];
+        let m = FastIca::params()
+            .random_state(42)
+            .fit(&DatasetBase::from(single.view()))
+            .unwrap();
+        assert!(m.predict(&single).iter().all(|v| v.is_finite()));
     }
 
     // Helper macro that produces test-cases with the pattern test_fast_ica_*
