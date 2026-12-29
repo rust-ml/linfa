@@ -25,8 +25,12 @@ impl<F: Float, D: Distance<F>> Transformer<Array2<F>, Result<Array2<F>>> for TSn
             return Err(TSneError::EmbeddingSizeTooLarge);
         };
 
-        if F::cast(nsamples - 1) < F::cast(3) * self.perplexity() {
+        if nsamples <= 1 || F::cast(nsamples - 1) < F::cast(3) * self.perplexity() {
             return Err(TSneError::PerplexityTooLarge);
+        }
+
+        if embedding_size == 0 || nfeatures == 0 {
+            return Ok(Array2::zeros((nsamples, self.embedding_size())));
         }
 
         // estimate number of preliminary iterations if not given
@@ -35,6 +39,7 @@ impl<F: Float, D: Distance<F>> Transformer<Array2<F>, Result<Array2<F>>> for TSn
             None => usize::min(self.max_iter() / 2, 250),
         };
 
+        let data = data.as_standard_layout();
         let data: Vec<_> = data.as_slice().unwrap().chunks(nfeatures).collect();
 
         let mut tsne = bhtsne::tSNE::new(&data);
@@ -194,5 +199,81 @@ mod tests {
         let ds = linfa_datasets::iris();
 
         TSneParams::embedding_size(5).transform(ds).unwrap();
+    }
+
+    #[test]
+    fn non_contiguous_input_works() -> Result<()> {
+        use ndarray::ShapeBuilder;
+        let raw: Vec<f64> = (0..60).map(|i| i as f64).collect();
+        let c_order = Array2::from_shape_vec((20, 3), raw.clone())?;
+        let f_order = Array2::from_shape_vec((20, 3).f(), raw)?;
+        let reversed = c_order.clone().reversed_axes();
+
+        let emb_c = TSneParams::embedding_size(2)
+            .perplexity(5.0)
+            .max_iter(10)
+            .transform(c_order)?;
+        let emb_f = TSneParams::embedding_size(2)
+            .perplexity(5.0)
+            .max_iter(10)
+            .transform(f_order)?;
+        assert_eq!(emb_f.dim(), (20, 2));
+        assert!(emb_f.iter().all(|v| v.is_finite()));
+        assert_ne!(emb_c.dim(), (0, 0));
+
+        // reversed_axes gives shape (3, 20) — also non-C-contiguous
+        let emb_r = TSneParams::embedding_size(2)
+            .perplexity(0.5)
+            .max_iter(10)
+            .transform(reversed)?;
+        assert_eq!(emb_r.dim(), (3, 2));
+        assert!(emb_r.iter().all(|v| v.is_finite()));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_zero_dim_inputs_no_panic() {
+        let empty: Array2<f64> = Array2::zeros((0, 3));
+        assert!(matches!(
+            TSneParams::embedding_size(2).transform(empty),
+            Err(TSneError::PerplexityTooLarge)
+        ));
+
+        let zero_feats: Array2<f64> = Array2::zeros((20, 0));
+        let emb = TSneParams::embedding_size(0).transform(zero_feats).unwrap();
+        assert_eq!(emb.dim(), (20, 0));
+
+        let ds = Array2::from_shape_vec((20, 3), (0..60).map(|i| i as f64).collect()).unwrap();
+        let emb = TSneParams::embedding_size(0).transform(ds).unwrap();
+        assert_eq!(emb.dim(), (20, 0));
+    }
+
+    #[test]
+    fn non_finite_hyperparams_rejected() {
+        let data = Array2::from_shape_vec((20, 3), (0..60).map(|i| i as f64).collect()).unwrap();
+        assert!(matches!(
+            TSneParams::embedding_size(2)
+                .perplexity(f64::NAN)
+                .transform(data.clone()),
+            Err(TSneError::NegativePerplexity)
+        ));
+        assert!(matches!(
+            TSneParams::embedding_size(2)
+                .perplexity(f64::INFINITY)
+                .transform(data.clone()),
+            Err(TSneError::PerplexityTooLarge)
+        ));
+        assert!(matches!(
+            TSneParams::embedding_size(2)
+                .approx_threshold(f64::NAN)
+                .transform(data.clone()),
+            Err(TSneError::NegativeApproximationThreshold)
+        ));
+        assert!(matches!(
+            TSneParams::embedding_size(2)
+                .approx_threshold(f64::INFINITY)
+                .transform(data),
+            Err(TSneError::NegativeApproximationThreshold)
+        ));
     }
 }
