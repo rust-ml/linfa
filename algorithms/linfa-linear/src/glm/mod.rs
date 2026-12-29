@@ -27,74 +27,68 @@ use serde_crate::{Deserialize, Serialize};
 use linfa::traits::*;
 use linfa::DatasetBase;
 
-/// Validates sample weights prior to fitting the model.
-fn validate_sample_weights<F: Float>(weights: &[f32], n_samples: usize) -> Result<(), F> {
-    if weights.len() != n_samples {
-        return Err(linfa::Error::MismatchedShapes(weights.len(), n_samples).into());
-    }
-
-    let mut has_positive_weight = false;
-
-    for &weight in weights {
-        if !weight.is_finite() || weight < 0.0 {
-            return Err(LinearError::InvalidWeights(F::cast(weight)));
-        }
-
-        if weight > 0.0 {
-            has_positive_weight = true;
-        }
-    }
-
-    if !has_positive_weight {
-        return Err(LinearError::InvalidWeights(F::zero()));
-    }
-
-    Ok(())
-}
-
-/// Computes the weighted mean of the targets using validated sample weights
-fn weighted_target_mean<F: Float>(targets: ArrayView1<'_, F>, weights: &[f32]) -> F {
-    let total_weight: f64 = weights.iter().map(|&weight| f64::from(weight)).sum();
-    let mut weighted_mean = F::zero();
-
-    for (&target, &weight) in targets.iter().zip(weights) {
-        let normalized_weight = F::cast(f64::from(weight) / total_weight);
-        weighted_mean += target * normalized_weight;
-    }
-
-    weighted_mean
-}
-
-/// Represenrs normalized sample weights and the number of observations that
-/// contribute to the objective
+/// Positive weights have mean one.
+/// The count also sets the scale of the penalty.
 struct SampleWeights<F: Float> {
     values: Array1<F>,
     positive_count: usize,
 }
 
-/// Scales the positive weights to have a mean of one
-fn normalize_sample_weights<F: Float>(weights: &[f32]) -> SampleWeights<F> {
-    let mut total_weight = 0.0f64;
-    let mut positive_count = 0;
-
-    for &weight in weights {
-        total_weight += f64::from(weight);
-
-        if weight > 0.0 {
-            positive_count += 1;
+impl<F: Float> SampleWeights<F> {
+    fn new(weights: &[f32], n_samples: usize) -> Result<Self, F> {
+        if weights.len() != n_samples {
+            return Err(linfa::Error::MismatchedShapes(weights.len(), n_samples).into());
         }
+
+        let mut total_weight = 0.0f64;
+        let mut positive_count = 0;
+        for &weight in weights {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(LinearError::InvalidWeights(F::cast(weight)));
+            }
+            if weight > 0.0 {
+                positive_count += 1;
+                total_weight += f64::from(weight);
+            }
+        }
+
+        if positive_count == 0 {
+            return Err(LinearError::InvalidWeights(F::zero()));
+        }
+
+        let scale = positive_count as f64 / total_weight;
+        let values = Array1::from_iter(
+            weights
+                .iter()
+                .map(|&weight| F::cast(f64::from(weight) * scale)),
+        );
+
+        Ok(Self {
+            values,
+            positive_count,
+        })
     }
 
-    let scale = positive_count as f64 / total_weight;
-    let values = Array1::from_iter(
-        weights
-            .iter()
-            .map(|&weight| F::cast(f64::from(weight) * scale)),
-    );
+    fn target_mean(&self, targets: ArrayView1<'_, F>) -> F {
+        let count = F::cast(self.positive_count);
+        let mut mean = F::zero();
+        for (&target, &weight) in targets.iter().zip(&self.values) {
+            if weight > F::zero() {
+                mean += target * (weight / count);
+            }
+        }
+        mean
+    }
 
-    SampleWeights {
-        values,
-        positive_count,
+    fn apply_to(&self, contributions: &mut Array1<F>) {
+        contributions.zip_mut_with(&self.values, |value, &weight| {
+            // Avoid multiplying non-finite contributions by zero, which would produce NaN
+            if weight == F::zero() {
+                *value = F::zero();
+            } else {
+                *value *= weight;
+            }
+        });
     }
 }
 
@@ -119,9 +113,10 @@ where
     fn fit(&self, ds: &DatasetBase<ArrayBase<D, Ix2>, T>) -> Result<Self::Object, F> {
         let (x, y) = (ds.records(), ds.as_single_targets());
 
-        if let Some(weights) = ds.weights() {
-            validate_sample_weights::<F>(weights, x.nrows())?;
-        }
+        let weights = match ds.weights() {
+            Some(raw) => Some(SampleWeights::<F>::new(raw, x.nrows())?),
+            None => None,
+        };
 
         let dist = TweedieDistribution::new(self.power())?;
         let link = self.link();
@@ -137,12 +132,20 @@ where
         // We initialize the coefficients and intercept
         let mut coef = Array::zeros(x.ncols());
         if self.fit_intercept() {
-            let target_mean = match ds.weights() {
-                Some(weights) => weighted_target_mean(y.view(), weights),
+            let target_mean = match &weights {
+                Some(weights) => weights.target_mean(y.view()),
                 None => y.mean().unwrap(),
             };
 
             let initial_intercept = link.link(&array![target_mean]);
+
+            if weights.is_some() && !initial_intercept[0].is_finite() {
+                return Err(linfa::Error::Parameters(
+                    "weighted target mean must give a finite initial intercept".into(),
+                )
+                .into());
+            }
+
             coef = concatenate!(Axis(0), initial_intercept, coef);
         }
 
@@ -152,13 +155,12 @@ where
         let problem = TweedieProblem {
             x: x.view(),
             y,
-            weights: ds.weights().map(normalize_sample_weights::<F>),
+            weights,
             fit_intercept: self.fit_intercept(),
             link: &link,
             dist,
             alpha: self.alpha(),
         };
-
         let linesearch = MoreThuenteLineSearch::new();
 
         // L-BFGS maintains a history of the past m updates of the
@@ -181,7 +183,7 @@ where
         } else {
             Ok(TweedieRegressor {
                 coef: coef.to_owned(),
-                intercept: F::cast(0.0),
+                intercept: F::cast(0.),
                 link,
             })
         }
@@ -199,18 +201,7 @@ struct TweedieProblem<'a, F: Float> {
 }
 
 impl<A: Float> TweedieProblem<'_, A> {
-    /// Applies normalized sample weights to individual loss or gradient values
-    fn apply_sample_weights(values: &mut Array1<A>, weights: &SampleWeights<A>) {
-        values.zip_mut_with(&weights.values, |value, &weight| {
-            if weight == A::zero() {
-                *value = A::zero();
-            } else {
-                *value *= weight;
-            }
-        });
-    }
-
-    /// Zero-weight observations shouldn't change the regularization strength
+    /// Ensures that adding a zero-weight observation leaves the penalty unchanged
     fn normalization_count(&self) -> A {
         let count = match &self.weights {
             Some(weights) => weights.positive_count,
@@ -222,7 +213,7 @@ impl<A: Float> TweedieProblem<'_, A> {
 
     fn ypred(&self, p: &Array1<A>) -> (Array1<A>, Array1<A>, usize) {
         let mut offset = 0;
-        let mut intercept = A::from(0.0).unwrap();
+        let mut intercept = A::from(0.).unwrap();
         if self.fit_intercept {
             offset = 1;
             intercept = *p.get(0).unwrap();
@@ -242,25 +233,19 @@ impl<A: Float> CostFunction for TweedieProblem<'_, A> {
     type Param = Array1<A>;
     type Output = A;
 
-    // This function calculates the value of the objective function we are trying
-    // to minimize,
+    // Minimize (sum of weighted unit deviances + alpha * ||coefficients||^2) / (2 * m).
+    // The weights sum to m, the number of positive weights or the sample count for an unweighted fit.
+    // The intercept is excluded from the penalty.
     //
-    // 0.5 * (deviance(y, ypred) + alpha * |p|_2^2) / n_samples
-    //
-    // - `p` is the parameter we are optimizing (coefficients and intercept)
-    // - `alpha` is the regularization hyperparameter
-    //
-    // Dividing by the number of samples doesn't change the minimum, but keeps the gradient
-    // independent of it: with the plain sum, the first step of L-BFGS (along the gradient, with
-    // no curvature information yet) grows with the number of samples, and can overflow the
-    // inverse link (`exp`), after which the line search never terminates.
+    // Dividing by m keeps the first L-BFGS step from growing with the sample count.
+    // A large first step can overflow the inverse log link and stall the line search.
     fn cost(&self, p: &Self::Param) -> std::result::Result<Self::Output, argmin::core::Error> {
         let (ypred, _, offset) = self.ypred(p);
 
         let deviance = match &self.weights {
             Some(weights) => {
                 let mut contributions = self.dist.unit_deviance(self.y, ypred.view())?;
-                Self::apply_sample_weights(&mut contributions, weights);
+                weights.apply_to(&mut contributions);
                 contributions.sum()
             }
             None => self.dist.deviance(self.y, ypred.view())?,
@@ -283,34 +268,32 @@ impl<A: Float> Gradient for TweedieProblem<'_, A> {
     fn gradient(&self, p: &Self::Param) -> std::result::Result<Self::Param, argmin::core::Error> {
         let (ypred, lin_pred, offset) = self.ypred(p);
 
-        let devp;
-        let der = self.link.inverse_derviative(&lin_pred);
-        let mut contributions = der * self.dist.deviance_derivative(self.y, ypred.view());
+        let inverse_derivative = self.link.inverse_derviative(&lin_pred);
+        let mut contributions =
+            inverse_derivative * self.dist.deviance_derivative(self.y, ypred.view());
 
         if let Some(weights) = &self.weights {
-            Self::apply_sample_weights(&mut contributions, weights);
+            weights.apply_to(&mut contributions);
         }
 
-        if self.fit_intercept {
-            devp = concatenate![
+        let deviance_gradient = if self.fit_intercept {
+            concatenate![
                 Axis(0),
                 array![contributions.sum()],
                 contributions.dot(&self.x)
-            ];
+            ]
         } else {
-            devp = contributions.dot(&self.x);
-        }
+            contributions.dot(&self.x)
+        };
 
         let pscaled = p
             .slice(s![offset..])
             .mapv(|x| x * A::from(self.alpha).unwrap());
 
-        let mut objp = devp.mapv(|x| x * A::from(0.5).unwrap());
-        objp.slice_mut(s![offset..]).zip_mut_with(&pscaled, |x, y| {
-            *x += *y;
-        });
+        let mut objp = deviance_gradient.mapv(|x| x * A::from(0.5).unwrap());
+        objp.slice_mut(s![offset..])
+            .zip_mut_with(&pscaled, |x, y| *x += *y);
 
-        // The gradient of the cost, divided by the number of samples as well
         Ok(objp / self.normalization_count())
     }
 }
@@ -333,7 +316,43 @@ impl<A: Float> Gradient for TweedieProblem<'_, A> {
 ///
 /// Learn more from sklearn's excellent [User Guide](https://scikit-learn.org/stable/modules/linear_model.html#generalized-linear-regression)
 ///
+/// ## Sample weights
+///
+/// Use `DatasetBase::with_weights` to set one finite non-negative weight per row.
+/// At least one weight must be positive. When fitting an intercept the link
+/// function must return a finite value for the weighted mean of the targets.
+///
+/// Scaling all weights by a positive constant leaves the objective unchanged.
+/// The penalty is divided by the number of positive weights so adding a row
+/// with zero weight does not weaken regularization. Targets must still be in
+/// the distribution's domain.
+/// With `alpha = 0`, integer weights are equivalent to repeating observations.
+///
 /// ## Examples
+///
+/// The first three rows follow `y = 2x + 3`. Giving the outlier zero weight
+/// keeps it from affecting the fit.
+///
+/// ```rust
+/// use linfa::traits::Fit;
+/// use linfa::Dataset;
+/// use linfa_linear::TweedieRegressor;
+/// use ndarray::array;
+///
+/// let features = array![[-1.0f64], [0.0], [1.0], [1.0]];
+/// let targets = array![1.0, 3.0, 5.0, 16.0];
+/// let dataset = Dataset::new(features, targets).with_weights(array![1.0f32, 1.0, 1.0, 0.0]);
+///
+/// let model = TweedieRegressor::params()
+///     .power(0.0)
+///     .alpha(0.0)
+///     .tol(1e-8)
+///     .fit(&dataset)
+///     .unwrap();
+///
+/// assert!((model.coef[0] - 2.0).abs() < 1e-6);
+/// assert!((model.intercept - 3.0).abs() < 1e-6);
+/// ```
 ///
 /// Here's an example on how to train a GLM on the `diabetes` dataset
 /// ```rust
@@ -397,10 +416,15 @@ mod tests {
         has_autotraits::<TweedieRegressorParams<f64>>();
     }
 
+    #[track_caller]
+    fn assert_same_fit(actual: &TweedieRegressor<f64>, expected: &TweedieRegressor<f64>) {
+        assert_abs_diff_eq!(actual.coef, expected.coef, epsilon = 1e-6);
+        assert_abs_diff_eq!(actual.intercept, expected.intercept, epsilon = 1e-6);
+    }
+
     #[test]
     fn test_glm_ignores_zero_weight_outlier() {
-        // The first three samples follow y = 2x + 3,
-        // The final sample should have no influence on the fitted model.
+        // Only the three samples on the line y = 2x + 3 have positive weight.
         let features = array![[-1.0f64], [0.0], [1.0], [1.0]];
         let targets = array![1.0, 3.0, 5.0, 16.0];
         let weights = array![1.0f32, 1.0, 1.0, 0.0];
@@ -430,13 +454,7 @@ mod tests {
         let original_model = params.fit(&original).unwrap();
         let weighted_model = params.fit(&weighted).unwrap();
 
-        assert_abs_diff_eq!(weighted_model.coef, original_model.coef, epsilon = 1e-6);
-
-        assert_abs_diff_eq!(
-            weighted_model.intercept,
-            original_model.intercept,
-            epsilon = 1e-6
-        );
+        assert_same_fit(&weighted_model, &original_model);
     }
 
     #[test]
@@ -454,13 +472,7 @@ mod tests {
             let weighted_dataset = dataset.clone().with_weights(weights);
             let weighted_model = params.fit(&weighted_dataset).unwrap();
 
-            assert_abs_diff_eq!(weighted_model.coef, unweighted_model.coef, epsilon = 1e-6);
-
-            assert_abs_diff_eq!(
-                weighted_model.intercept,
-                unweighted_model.intercept,
-                epsilon = 1e-6
-            );
+            assert_same_fit(&weighted_model, &unweighted_model);
         }
     }
 
@@ -479,13 +491,7 @@ mod tests {
         let weighted_model = params.fit(&weighted_dataset).unwrap();
         let duplicated_model = params.fit(&duplicated_dataset).unwrap();
 
-        assert_abs_diff_eq!(weighted_model.coef, duplicated_model.coef, epsilon = 1e-6);
-
-        assert_abs_diff_eq!(
-            weighted_model.intercept,
-            duplicated_model.intercept,
-            epsilon = 1e-6
-        );
+        assert_same_fit(&weighted_model, &duplicated_model);
     }
 
     #[test]
@@ -505,13 +511,40 @@ mod tests {
         let original_model = params.fit(&original_dataset).unwrap();
         let scaled_model = params.fit(&scaled_dataset).unwrap();
 
-        assert_abs_diff_eq!(original_model.coef, scaled_model.coef, epsilon = 1e-6);
+        assert_same_fit(&original_model, &scaled_model);
+    }
 
-        assert_abs_diff_eq!(
-            original_model.intercept,
-            scaled_model.intercept,
-            epsilon = 1e-6
-        );
+    #[test]
+    fn test_weighted_poisson_fit() {
+        let dataset = Dataset::new(
+            array![[0.0f64], [0.0], [1.0], [1.0]],
+            array![1.0, 5.0, 2.0, 8.0],
+        )
+        .with_weights(array![3.0f32, 1.0, 1.0, 2.0]);
+
+        let model = TweedieRegressor::params()
+            .power(1.0)
+            .alpha(0.0)
+            .tol(1e-8)
+            .fit(&dataset)
+            .unwrap();
+
+        // The two groups have weighted means 2 and 6
+        assert_abs_diff_eq!(model.intercept, 2.0f64.ln(), epsilon = 1e-6);
+        assert_abs_diff_eq!(model.coef[0], 3.0f64.ln(), epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_weighted_poisson_rejects_non_finite_initial_intercept() {
+        let dataset = Dataset::new(array![[0.0f64], [1.0]], array![0.0, 4.0])
+            .with_weights(array![1.0f32, 0.0]);
+
+        let result = TweedieRegressor::params().power(1.0).fit(&dataset);
+
+        assert!(matches!(
+            result,
+            Err(LinearError::BaseCrate(linfa::Error::Parameters(_)))
+        ));
     }
 
     #[test]
@@ -592,7 +625,8 @@ mod tests {
         let targets = array![2.0f64, 4.0, 8.0];
         let weights = [1.0f32, 2.0, 3.0];
 
-        let mean = weighted_target_mean(targets.view(), &weights);
+        let weights = SampleWeights::new(&weights, targets.len()).unwrap();
+        let mean = weights.target_mean(targets.view());
 
         assert_abs_diff_eq!(mean, 34.0 / 6.0, epsilon = 1e-10);
     }
@@ -602,7 +636,8 @@ mod tests {
         let targets = array![1.0f64, 3.0, 5.0, 16.0];
         let weights = [1.0f32, 1.0, 1.0, 0.0];
 
-        let mean = weighted_target_mean(targets.view(), &weights);
+        let weights = SampleWeights::new(&weights, targets.len()).unwrap();
+        let mean = weights.target_mean(targets.view());
 
         assert_abs_diff_eq!(mean, 3.0, epsilon = 1e-10);
     }
@@ -612,9 +647,34 @@ mod tests {
         let targets = array![2.0f64, 4.0, 6.0];
         let weights = [5.0f32, 5.0, 5.0];
 
-        let mean = weighted_target_mean(targets.view(), &weights);
+        let weights = SampleWeights::new(&weights, targets.len()).unwrap();
+        let mean = weights.target_mean(targets.view());
 
         assert_abs_diff_eq!(mean, targets.mean().unwrap(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_zero_weight_ignores_overflowing_poisson_prediction() {
+        // The first row fits exactly and the second row overflows exp(1000)
+        let features = array![[0.0f64], [1000.0]];
+        let targets = array![1.0, 1.0];
+        let parameters = array![0.0, 1.0];
+        let problem = TweedieProblem {
+            x: features.view(),
+            y: targets.view(),
+            weights: Some(SampleWeights::new(&[1.0, 0.0], features.nrows()).unwrap()),
+            fit_intercept: true,
+            link: &Link::Log,
+            dist: TweedieDistribution::new(1.0).unwrap(),
+            alpha: 0.0,
+        };
+
+        assert_abs_diff_eq!(problem.cost(&parameters).unwrap(), 0.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(
+            problem.gradient(&parameters).unwrap(),
+            array![0.0, 0.0],
+            epsilon = 1e-12
+        );
     }
 
     #[test]
@@ -627,7 +687,7 @@ mod tests {
             let problem = TweedieProblem {
                 x: features.view(),
                 y: targets.view(),
-                weights: Some(normalize_sample_weights(&weights)),
+                weights: Some(SampleWeights::new(&weights, features.nrows()).unwrap()),
                 fit_intercept: true,
                 link: &Link::Identity,
                 dist: TweedieDistribution::new(0.0).unwrap(),
@@ -649,12 +709,12 @@ mod tests {
         let coef = array![0.5, -0.3, 0.2, 0.1];
         // Deterministic features, uniform-like in [-1, 1)
         let x = Array2::from_shape_fn((2000, 4), |(i, j)| {
-            (((i as f64) * 12.9898 + (j as f64) * 78.233).sin() * 43758.5453).fract()
+            ((i as f64 * 12.9898 + j as f64 * 78.233).sin() * 43758.5453).fract()
         });
         let y = x.dot(&coef).mapv(|v| (v + 0.2).exp());
         let glm = TweedieRegressor::params()
-            .alpha(0.0)
-            .power(1.0)
+            .alpha(0.)
+            .power(1.)
             .link(Link::Log)
             .tol(1e-8)
             .fit(&Dataset::new(x, y))
@@ -664,7 +724,7 @@ mod tests {
     }
 
     /// Checks the analytical gradient against finite differences of the
-    /// objective for each supported distribution
+    /// objective for each tested distribution.
     fn check_gradient_matches_cost(weights: Option<&[f32]>, fit_intercept: bool) {
         let x = Array2::from_shape_fn((50, 3), |(i, j)| {
             ((i as f64 * 12.9898 + j as f64 * 78.233).sin() * 43758.5453).fract()
@@ -684,7 +744,7 @@ mod tests {
             let problem = TweedieProblem {
                 x: x.view(),
                 y: y.view(),
-                weights: weights.map(normalize_sample_weights::<f64>),
+                weights: weights.map(|raw| SampleWeights::new(raw, x.nrows()).unwrap()),
                 fit_intercept,
                 link: &link,
                 dist: TweedieDistribution::new(power).unwrap(),
@@ -735,8 +795,9 @@ mod tests {
 
         check_gradient_matches_cost(Some(&weights), false);
     }
+
     macro_rules! test_tweedie {
-        ($($name:ident: { power: $power:expr, intercept: $intercept:expr, },)*) => {
+        ($($name:ident: {power: $power:expr, intercept: $intercept:expr,},)*) => {
             $(
                 #[test]
                 fn $name() {
@@ -766,7 +827,7 @@ mod tests {
                     }
                 }
             )*
-        };
+        }
     }
 
     test_tweedie! {
