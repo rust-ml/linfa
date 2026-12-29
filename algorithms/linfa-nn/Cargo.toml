@@ -29,7 +29,7 @@ ndarray-stats = "0.6"
 noisy_float = "0.2.0"
 thiserror = "2.0"
 
-kdtree = "0.7.0"
+kdtree = "0.8.0"
 
 linfa = { version = "0.9.0", path = "../.." }
 
