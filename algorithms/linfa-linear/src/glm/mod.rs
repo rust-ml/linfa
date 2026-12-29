@@ -27,6 +27,31 @@ use serde_crate::{Deserialize, Serialize};
 use linfa::traits::*;
 use linfa::DatasetBase;
 
+/// Validates sample weights prior to fitting the model.
+fn validate_sample_weights<F: Float>(weights: &[f32], n_samples: usize) -> Result<(), F> {
+    if weights.len() != n_samples {
+        return Err(linfa::Error::MismatchedShapes(weights.len(), n_samples).into());
+    }
+
+    let mut has_positive_weight = false;
+
+    for &weight in weights {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(LinearError::InvalidWeights(F::cast(weight)));
+        }
+
+        if weight > 0.0 {
+            has_positive_weight = true;
+        }
+    }
+
+    if !has_positive_weight {
+        return Err(LinearError::InvalidWeights(F::zero()));
+    }
+
+    Ok(())
+}
+
 impl<F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = F>>
     Fit<ArrayBase<D, Ix2>, T, LinearError<F>> for TweedieRegressorValidParams<F>
 where
@@ -47,6 +72,10 @@ where
 
     fn fit(&self, ds: &DatasetBase<ArrayBase<D, Ix2>, T>) -> Result<Self::Object, F> {
         let (x, y) = (ds.records(), ds.as_single_targets());
+
+        if let Some(weights) = ds.weights() {
+            validate_sample_weights::<F>(weights, x.nrows())?;
+        }
 
         let dist = TweedieDistribution::new(self.power())?;
         let link = self.link();
@@ -296,6 +325,60 @@ mod tests {
 
         assert_abs_diff_eq!(model.coef[0], 2.0, epsilon = 1e-6);
         assert_abs_diff_eq!(model.intercept, 3.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_glm_rejects_negative_weights() {
+        let dataset = Dataset::new(array![[0.0f64], [1.0]], array![1.0, 2.0])
+            .with_weights(array![1.0f32, -0.5]);
+
+        let result = TweedieRegressor::params().fit(&dataset);
+
+        assert!(matches!(
+            result,
+            Err(LinearError::InvalidWeights(weight)) if weight < 0.0
+        ));
+    }
+
+    #[test]
+    fn test_glm_rejects_all_zero_weights() {
+        let dataset = Dataset::new(array![[0.0f64], [1.0]], array![1.0, 2.0])
+            .with_weights(array![0.0f32, 0.0]);
+
+        let result = TweedieRegressor::params().fit(&dataset);
+
+        assert!(matches!(
+            result,
+            Err(LinearError::InvalidWeights(weight)) if weight == 0.0
+        ));
+    }
+
+    #[test]
+    fn test_glm_rejects_mismatched_weights_length() {
+        let dataset =
+            Dataset::new(array![[0.0f64], [1.0]], array![1.0, 2.0]).with_weights(array![1.0f32]);
+
+        let result = TweedieRegressor::params().fit(&dataset);
+
+        assert!(matches!(
+            result,
+            Err(LinearError::BaseCrate(linfa::Error::MismatchedShapes(1, 2)))
+        ));
+    }
+
+    #[test]
+    fn test_glm_rejects_non_finite_weights() {
+        for invalid_weight in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let dataset = Dataset::new(array![[0.0f64], [1.0]], array![1.0, 2.0])
+                .with_weights(array![1.0f32, invalid_weight]);
+
+            let result = TweedieRegressor::params().fit(&dataset);
+
+            assert!(matches!(
+                result,
+                Err(LinearError::InvalidWeights(weight)) if !weight.is_finite()
+            ));
+        }
     }
 
     /// With many samples, the first step of L-BFGS must not overflow the inverse link: the
