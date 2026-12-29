@@ -52,6 +52,19 @@ fn validate_sample_weights<F: Float>(weights: &[f32], n_samples: usize) -> Resul
     Ok(())
 }
 
+/// Computes the weighted mean of the targets using validated sample weights
+fn weighted_target_mean<F: Float>(targets: ArrayView1<'_, F>, weights: &[f32]) -> F {
+    let total_weight: f64 = weights.iter().map(|&weight| f64::from(weight)).sum();
+    let mut weighted_mean = F::zero();
+
+    for (&target, &weight) in targets.iter().zip(weights) {
+        let normalized_weight = F::cast(f64::from(weight) / total_weight);
+        weighted_mean += target * normalized_weight;
+    }
+
+    weighted_mean
+}
+
 impl<F: Float, D: Data<Elem = F>, T: AsSingleTargets<Elem = F>>
     Fit<ArrayBase<D, Ix2>, T, LinearError<F>> for TweedieRegressorValidParams<F>
 where
@@ -91,8 +104,13 @@ where
         // We initialize the coefficients and intercept
         let mut coef = Array::zeros(x.ncols());
         if self.fit_intercept() {
-            let temp = link.link(&array![y.mean().unwrap()]);
-            coef = concatenate!(Axis(0), temp, coef);
+            let target_mean = match ds.weights() {
+                Some(weights) => weighted_target_mean(y.view(), weights),
+                None => y.mean().unwrap(),
+            };
+
+            let initial_intercept = link.link(&array![target_mean]);
+            coef = concatenate!(Axis(0), initial_intercept, coef);
         }
 
         // Constructing a struct that satisfies the requirements of the L-BFGS solver
@@ -379,6 +397,36 @@ mod tests {
                 Err(LinearError::InvalidWeights(weight)) if !weight.is_finite()
             ));
         }
+    }
+
+    #[test]
+    fn test_weighted_target_mean() {
+        let targets = array![2.0f64, 4.0, 8.0];
+        let weights = [1.0f32, 2.0, 3.0];
+
+        let mean = weighted_target_mean(targets.view(), &weights);
+
+        assert_abs_diff_eq!(mean, 34.0 / 6.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_weighted_target_mean_ignores_zero_weight() {
+        let targets = array![1.0f64, 3.0, 5.0, 16.0];
+        let weights = [1.0f32, 1.0, 1.0, 0.0];
+
+        let mean = weighted_target_mean(targets.view(), &weights);
+
+        assert_abs_diff_eq!(mean, 3.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_weighted_target_mean_uniform_weights() {
+        let targets = array![2.0f64, 4.0, 6.0];
+        let weights = [5.0f32, 5.0, 5.0];
+
+        let mean = weighted_target_mean(targets.view(), &weights);
+
+        assert_abs_diff_eq!(mean, targets.mean().unwrap(), epsilon = 1e-10);
     }
 
     /// With many samples, the first step of L-BFGS must not overflow the inverse link: the
