@@ -19,7 +19,7 @@ pub enum LinearError<F: Float> {
     NotEnoughTargets,
     #[error("penalty should be positive, but is {0}")]
     InvalidPenalty(F),
-    #[error("sample weights must be non-negative, but found {0}")]
+    #[error("sample weights must be finite and non-negative with a positive sum (found {0})")]
     InvalidWeights(F),
     #[error("tweedie distribution power should not be in (0, 1), but is {0}")]
     InvalidTweediePower(F),
