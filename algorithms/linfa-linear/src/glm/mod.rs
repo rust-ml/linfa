@@ -99,7 +99,7 @@ where
         } else {
             Ok(TweedieRegressor {
                 coef: coef.to_owned(),
-                intercept: F::cast(0.),
+                intercept: F::cast(0.0),
                 link,
             })
         }
@@ -118,7 +118,7 @@ struct TweedieProblem<'a, F: Float> {
 impl<A: Float> TweedieProblem<'_, A> {
     fn ypred(&self, p: &Array1<A>) -> (Array1<A>, Array1<A>, usize) {
         let mut offset = 0;
-        let mut intercept = A::from(0.).unwrap();
+        let mut intercept = A::from(0.0).unwrap();
         if self.fit_intercept {
             offset = 1;
             intercept = *p.get(0).unwrap();
@@ -186,8 +186,9 @@ impl<A: Float> Gradient for TweedieProblem<'_, A> {
             .mapv(|x| x * A::from(self.alpha).unwrap());
 
         let mut objp = devp.mapv(|x| x * A::from(0.5).unwrap());
-        objp.slice_mut(s![offset..])
-            .zip_mut_with(&pscaled, |x, y| *x += *y);
+        objp.slice_mut(s![offset..]).zip_mut_with(&pscaled, |x, y| {
+            *x += *y;
+        });
 
         // The gradient of the cost, divided by the number of samples as well
         Ok(objp / A::cast(self.y.len()))
@@ -276,6 +277,27 @@ mod tests {
         has_autotraits::<TweedieRegressorParams<f64>>();
     }
 
+    #[test]
+    fn test_glm_ignores_zero_weight_outlier() {
+        // The first three samples follow y = 2x + 3,
+        // The final sample should have no influence on the fitted model.
+        let features = array![[-1.0f64], [0.0], [1.0], [1.0]];
+        let targets = array![1.0, 3.0, 5.0, 16.0];
+        let weights = array![1.0f32, 1.0, 1.0, 0.0];
+
+        let dataset = Dataset::new(features, targets).with_weights(weights);
+
+        let model = TweedieRegressor::params()
+            .power(0.0)
+            .alpha(0.0)
+            .tol(1e-8)
+            .fit(&dataset)
+            .unwrap();
+
+        assert_abs_diff_eq!(model.coef[0], 2.0, epsilon = 1e-6);
+        assert_abs_diff_eq!(model.intercept, 3.0, epsilon = 1e-6);
+    }
+
     /// With many samples, the first step of L-BFGS must not overflow the inverse link: the
     /// objective is scaled by the number of samples. Without that, this fit never terminates.
     #[test]
@@ -283,12 +305,12 @@ mod tests {
         let coef = array![0.5, -0.3, 0.2, 0.1];
         // Deterministic features, uniform-like in [-1, 1)
         let x = Array2::from_shape_fn((2000, 4), |(i, j)| {
-            ((i as f64 * 12.9898 + j as f64 * 78.233).sin() * 43758.5453).fract()
+            (((i as f64) * 12.9898 + (j as f64) * 78.233).sin() * 43758.5453).fract()
         });
         let y = x.dot(&coef).mapv(|v| (v + 0.2).exp());
         let glm = TweedieRegressor::params()
-            .alpha(0.)
-            .power(1.)
+            .alpha(0.0)
+            .power(1.0)
             .link(Link::Log)
             .tol(1e-8)
             .fit(&Dataset::new(x, y))
@@ -302,15 +324,15 @@ mod tests {
     #[test]
     fn test_gradient_matches_cost() {
         let x = Array2::from_shape_fn((50, 3), |(i, j)| {
-            ((i as f64 * 12.9898 + j as f64 * 78.233).sin() * 43758.5453).fract()
+            (((i as f64) * 12.9898 + (j as f64) * 78.233).sin() * 43758.5453).fract()
         });
         let y = x.dot(&array![0.3, -0.2, 0.1]).mapv(|v| (v + 0.5).exp());
         let links = [
-            (0., Link::Identity),
-            (1., Link::Log),
+            (0.0, Link::Identity),
+            (1.0, Link::Log),
             (1.5, Link::Log),
-            (2., Link::Log),
-            (3., Link::Log),
+            (2.0, Link::Log),
+            (3.0, Link::Log),
         ];
         for (power, link) in links {
             let problem = TweedieProblem {
@@ -327,7 +349,7 @@ mod tests {
                 let (mut a, mut b) = (p.clone(), p.clone());
                 a[k] += h;
                 b[k] -= h;
-                (problem.cost(&a).unwrap() - problem.cost(&b).unwrap()) / (2. * h)
+                (problem.cost(&a).unwrap() - problem.cost(&b).unwrap()) / (2.0 * h)
             });
             assert_abs_diff_eq!(
                 problem.gradient(&p).unwrap(),
@@ -338,7 +360,7 @@ mod tests {
     }
 
     macro_rules! test_tweedie {
-        ($($name:ident: {power: $power:expr, intercept: $intercept:expr,},)*) => {
+        ($($name:ident: { power: $power:expr, intercept: $intercept:expr, },)*) => {
             $(
                 #[test]
                 fn $name() {
@@ -368,7 +390,7 @@ mod tests {
                     }
                 }
             )*
-        }
+        };
     }
 
     test_tweedie! {
