@@ -198,7 +198,7 @@ impl<'a, F: Float, D: Distance<F>> BallTreeIndex<'a, F, D> {
     ) -> Result<Vec<(Point<'_, F>, usize)>, NnError> {
         if self.dim != point.len() {
             Err(NnError::WrongDimension)
-        } else if self.len == 0 {
+        } else if self.len == 0 || k == 0 {
             Ok(Vec::new())
         } else {
             let mut out: BinaryHeap<MaxHeapElem<_, _>> = BinaryHeap::new();
@@ -268,6 +268,12 @@ impl<F: Float, D: Distance<F>> NearestNeighbourIndex<F> for BallTreeIndex<'_, F,
         point: Point<'_, F>,
         range: F,
     ) -> Result<Vec<(Point<'_, F>, usize)>, NnError> {
+        if self.dim != point.len() {
+            return Err(NnError::WrongDimension);
+        }
+        if range < F::zero() {
+            return Ok(Vec::new());
+        }
         let range = self.dist_fn.dist_to_rdist(range);
         self.nn_helper(point, self.len, range)
     }
@@ -409,5 +415,22 @@ mod test {
         });
         let tree = BallTreeIndex::new(&points, 2, L2Dist).unwrap();
         assert!(depth(&tree.tree) <= 14);
+    }
+
+    #[test]
+    fn k_zero_and_negative_range() {
+        let points = arr2(&[[0.0_f64, 0.0], [0.5, 0.0], [2.0, 0.0]]);
+        let tree = BallTreeIndex::new(&points, 2, L2Dist).unwrap();
+
+        assert!(tree
+            .k_nearest(arr1(&[0.0, 0.0]).view(), 0)
+            .unwrap()
+            .is_empty());
+        assert!(tree.k_nearest(arr1(&[0.0]).view(), 0).is_err());
+        assert!(tree
+            .within_range(arr1(&[0.0, 0.0]).view(), -1.0)
+            .unwrap()
+            .is_empty());
+        assert!(tree.within_range(arr1(&[0.0]).view(), -1.0).is_err());
     }
 }
