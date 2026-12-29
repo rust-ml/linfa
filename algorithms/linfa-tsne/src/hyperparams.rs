@@ -145,9 +145,11 @@ impl<F: Float, D> ParamGuard for TSneParams<F, D> {
 
     /// Validates parameters
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.perplexity.is_negative() {
+        if self.0.perplexity.is_nan() || self.0.perplexity.is_negative() {
             Err(TSneError::NegativePerplexity)
-        } else if self.0.approx_threshold.is_negative() {
+        } else if !self.0.perplexity.is_finite() {
+            Err(TSneError::PerplexityTooLarge)
+        } else if !self.0.approx_threshold.is_finite() || self.0.approx_threshold.is_negative() {
             Err(TSneError::NegativeApproximationThreshold)
         } else {
             Ok(&self.0)
