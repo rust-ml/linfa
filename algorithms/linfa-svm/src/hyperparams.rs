@@ -231,16 +231,22 @@ impl<F: Float, L> ParamGuard for SvmParams<F, L> {
             ));
         }
         if let Some((c1, c2)) = self.0.c {
-            if c1 <= F::zero() || c2 <= F::zero() {
+            if !c1.is_finite() || !c2.is_finite() || c1 <= F::zero() || c2 <= F::zero() {
                 return Err(SvmError::InvalidC((
                     c1.to_f32().unwrap(),
                     c2.to_f32().unwrap(),
                 )));
             }
         }
-        if let Some((nu, _)) = self.0.nu {
-            if nu <= F::zero() || nu > F::one() {
+        if let Some((nu, c)) = self.0.nu {
+            if !nu.is_finite() || nu <= F::zero() || nu > F::one() {
                 return Err(SvmError::InvalidNu(nu.to_f32().unwrap()));
+            }
+            if !c.is_finite() || c <= F::zero() {
+                return Err(SvmError::InvalidC((
+                    c.to_f32().unwrap(),
+                    c.to_f32().unwrap(),
+                )));
             }
         }
 
