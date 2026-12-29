@@ -241,27 +241,38 @@ impl<F: Float, D: Data<Elem = F>> Fit<ArrayBase<D, Ix2>, ArrayBase<D, Ix2>, PlsE
 
             // compute scores, i.e. the projections of x and Y
             let x_scores_k = xk.dot(&x_weights_k);
+            let x_scores_ss = x_scores_k.dot(&x_scores_k);
+            if x_scores_ss == F::zero() {
+                return Err(PlsError::PowerMethodConstantResidualError());
+            }
             let y_ss = if norm_y_weights {
                 F::one()
             } else {
                 y_weights_k.dot(&y_weights_k)
             };
+            if y_ss == F::zero() {
+                return Err(PlsError::PowerMethodConstantResidualError());
+            }
             let y_scores_k = yk.dot(&y_weights_k) / y_ss;
 
             // Deflation: subtract rank-one approx to obtain xk+1 and yk+1
-            let x_loadings_k = x_scores_k.dot(&xk) / x_scores_k.dot(&x_scores_k);
+            let x_loadings_k = x_scores_k.dot(&xk) / x_scores_ss;
             xk = xk - utils::outer(&x_scores_k, &x_loadings_k); // outer product
 
             let y_loadings_k = match self.deflation_mode() {
                 DeflationMode::Canonical => {
+                    let y_scores_ss = y_scores_k.dot(&y_scores_k);
+                    if y_scores_ss == F::zero() {
+                        return Err(PlsError::PowerMethodConstantResidualError());
+                    }
                     // regress yk on y_score
-                    let y_loadings_k = y_scores_k.dot(&yk) / y_scores_k.dot(&y_scores_k);
+                    let y_loadings_k = y_scores_k.dot(&yk) / y_scores_ss;
                     yk = yk - utils::outer(&y_scores_k, &y_loadings_k); // outer product
                     y_loadings_k
                 }
                 DeflationMode::Regression => {
                     // regress yk on x_score
-                    let y_loadings_k = x_scores_k.dot(&yk) / x_scores_k.dot(&x_scores_k);
+                    let y_loadings_k = x_scores_k.dot(&yk) / x_scores_ss;
                     yk = yk - utils::outer(&x_scores_k, &y_loadings_k); // outer product
                     y_loadings_k
                 }
@@ -342,14 +353,26 @@ impl<F: Float> PlsValidParams<F> {
         let mut converged = false;
         while n_iter < self.max_iter() {
             x_weights = match self.mode() {
-                Mode::A => x.t().dot(&y_score) / y_score.dot(&y_score),
+                Mode::A => {
+                    let y_ss = y_score.dot(&y_score);
+                    if y_ss == F::zero() {
+                        return Err(PlsError::PowerMethodConstantResidualError());
+                    }
+                    x.t().dot(&y_score) / y_ss
+                }
                 Mode::B => x_pinv.to_owned().unwrap().dot(&y_score),
             };
             x_weights /= x_weights.dot(&x_weights).sqrt() + eps;
             let x_score = x.dot(&x_weights);
 
             y_weights = match self.mode() {
-                Mode::A => y.t().dot(&x_score) / x_score.dot(&x_score),
+                Mode::A => {
+                    let x_ss = x_score.dot(&x_score);
+                    if x_ss == F::zero() {
+                        return Err(PlsError::PowerMethodConstantResidualError());
+                    }
+                    y.t().dot(&x_score) / x_ss
+                }
                 Mode::B => y_pinv.to_owned().unwrap().dot(&x_score),
             };
 
@@ -818,6 +841,36 @@ mod tests {
         assert!(matches!(
             Pls::regression(2).fit(&ds).unwrap_err(),
             PlsError::PowerMethodConstantResidualError()
+        ));
+    }
+
+    #[test]
+    fn test_pls_constant_x_returns_err() {
+        let const_x = Dataset::new(
+            array![[5.0_f64, 5.0], [5.0, 5.0], [5.0, 5.0], [5.0, 5.0]],
+            array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 9.0]],
+        );
+        for algo in [Algorithm::Nipals, Algorithm::Svd] {
+            assert!(matches!(
+                Pls::regression(1).algorithm(algo).fit(&const_x),
+                Err(PlsError::PowerMethodConstantResidualError())
+            ));
+            assert!(matches!(
+                Pls::canonical(1).algorithm(algo).fit(&const_x),
+                Err(PlsError::PowerMethodConstantResidualError())
+            ));
+        }
+    }
+
+    #[test]
+    fn test_pls_canonical_svd_constant_y_returns_err() {
+        let const_y = Dataset::new(
+            array![[1.0_f64, 2.0], [3.0, 4.0], [5.0, 7.0], [7.0, 8.0]],
+            array![[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+        );
+        assert!(matches!(
+            Pls::canonical(1).algorithm(Algorithm::Svd).fit(&const_y),
+            Err(PlsError::PowerMethodConstantResidualError())
         ));
     }
 }
