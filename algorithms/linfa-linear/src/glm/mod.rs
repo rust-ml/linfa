@@ -440,6 +440,100 @@ mod tests {
     }
 
     #[test]
+    fn test_glm_uniform_weights_match_unweighted_fit() {
+        let features = array![[-1.0f64], [0.0], [1.0], [2.0]];
+        let targets = array![1.0, 3.0, 2.0, 6.0];
+        let dataset = Dataset::new(features, targets);
+
+        let params = TweedieRegressor::params().power(0.0).alpha(0.75).tol(1e-8);
+
+        let unweighted_model = params.fit(&dataset).unwrap();
+
+        for weight in [1.0f32, 5.0] {
+            let weights = Array1::from_elem(dataset.records().nrows(), weight);
+            let weighted_dataset = dataset.clone().with_weights(weights);
+            let weighted_model = params.fit(&weighted_dataset).unwrap();
+
+            assert_abs_diff_eq!(weighted_model.coef, unweighted_model.coef, epsilon = 1e-6);
+
+            assert_abs_diff_eq!(
+                weighted_model.intercept,
+                unweighted_model.intercept,
+                epsilon = 1e-6
+            );
+        }
+    }
+
+    #[test]
+    fn test_glm_integer_weights_match_duplicated_samples() {
+        let weighted_dataset = Dataset::new(array![[-1.0f64], [0.0], [1.0]], array![1.0, 4.0, 5.0])
+            .with_weights(array![1.0f32, 3.0, 2.0]);
+
+        let duplicated_dataset = Dataset::new(
+            array![[-1.0f64], [0.0], [0.0], [0.0], [1.0], [1.0]],
+            array![1.0, 4.0, 4.0, 4.0, 5.0, 5.0],
+        );
+
+        let params = TweedieRegressor::params().power(0.0).alpha(0.0).tol(1e-8);
+
+        let weighted_model = params.fit(&weighted_dataset).unwrap();
+        let duplicated_model = params.fit(&duplicated_dataset).unwrap();
+
+        assert_abs_diff_eq!(weighted_model.coef, duplicated_model.coef, epsilon = 1e-6);
+
+        assert_abs_diff_eq!(
+            weighted_model.intercept,
+            duplicated_model.intercept,
+            epsilon = 1e-6
+        );
+    }
+
+    #[test]
+    fn test_glm_rescaling_weights_preserves_fit() {
+        let features = array![[-1.0f64], [0.0], [1.0], [2.0]];
+        let targets = array![1.0, 3.0, 2.0, 6.0];
+        let dataset = Dataset::new(features, targets);
+
+        let original_weights = array![1.0f32, 2.0, 0.5, 3.0];
+        let scaled_weights = &original_weights * 10.0;
+
+        let original_dataset = dataset.clone().with_weights(original_weights);
+        let scaled_dataset = dataset.with_weights(scaled_weights);
+
+        let params = TweedieRegressor::params().power(0.0).alpha(0.75).tol(1e-8);
+
+        let original_model = params.fit(&original_dataset).unwrap();
+        let scaled_model = params.fit(&scaled_dataset).unwrap();
+
+        assert_abs_diff_eq!(original_model.coef, scaled_model.coef, epsilon = 1e-6);
+
+        assert_abs_diff_eq!(
+            original_model.intercept,
+            scaled_model.intercept,
+            epsilon = 1e-6
+        );
+    }
+
+    #[test]
+    fn test_glm_weighted_fit_f32() {
+        let features = array![[-1.0f32], [0.0], [1.0], [1.0]];
+        let targets = array![1.0f32, 3.0, 5.0, 16.0];
+        let weights = array![1.0f32, 1.0, 1.0, 0.0];
+
+        let dataset = Dataset::new(features, targets).with_weights(weights);
+
+        let model = TweedieRegressor::params()
+            .power(0.0)
+            .alpha(0.0)
+            .tol(1e-5)
+            .fit(&dataset)
+            .unwrap();
+
+        assert_abs_diff_eq!(model.coef[0], 2.0, epsilon = 1e-4);
+        assert_abs_diff_eq!(model.intercept, 3.0, epsilon = 1e-4);
+    }
+
+    #[test]
     fn test_glm_rejects_negative_weights() {
         let dataset = Dataset::new(array![[0.0f64], [1.0]], array![1.0, 2.0])
             .with_weights(array![1.0f32, -0.5]);
