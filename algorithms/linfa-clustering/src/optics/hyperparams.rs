@@ -92,7 +92,7 @@ impl<F: Float, D, N> ParamGuard for OpticsParams<F, D, N> {
     type Error = OpticsError;
 
     fn check_ref(&self) -> Result<&Self::Checked, OpticsError> {
-        if self.0.tolerance <= F::zero() {
+        if self.0.tolerance.is_nan() || self.0.tolerance <= F::zero() {
             Err(OpticsError::InvalidValue(
                 "`tolerance` must be greater than 0!".to_string(),
             ))
@@ -112,3 +112,22 @@ impl<F: Float, D, N> ParamGuard for OpticsParams<F, D, N> {
     }
 }
 impl<F: Float, D, N> TransformGuard for OpticsParams<F, D, N> {}
+
+#[cfg(test)]
+mod tests {
+    use super::OpticsParams;
+    use linfa::ParamGuard;
+    use linfa_nn::{distance::L2Dist, CommonNearestNeighbour};
+
+    #[test]
+    fn tolerance_rejects_nan_and_allows_infinity() {
+        assert!(OpticsParams::new(2, L2Dist, CommonNearestNeighbour::KdTree)
+            .tolerance(f64::NAN)
+            .check()
+            .is_err());
+        assert!(OpticsParams::new(2, L2Dist, CommonNearestNeighbour::KdTree)
+            .tolerance(f64::INFINITY)
+            .check()
+            .is_ok());
+    }
+}

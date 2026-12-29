@@ -175,11 +175,11 @@ impl<F: Float, R: Rng> ParamGuard for GmmParams<F, R> {
             Err(GmmError::InvalidValue(
                 "`n_clusters` cannot be 0!".to_string(),
             ))
-        } else if self.0.tolerance <= F::zero() {
+        } else if !self.0.tolerance.is_finite() || self.0.tolerance <= F::zero() {
             Err(GmmError::InvalidValue(
                 "`tolerance` must be greater than 0!".to_string(),
             ))
-        } else if self.0.reg_covar < F::zero() {
+        } else if !self.0.reg_covar.is_finite() || self.0.reg_covar < F::zero() {
             Err(GmmError::InvalidValue(
                 "`reg_covar` must be positive!".to_string(),
             ))
@@ -197,5 +197,19 @@ impl<F: Float, R: Rng> ParamGuard for GmmParams<F, R> {
     fn check(self) -> Result<Self::Checked, GmmError> {
         self.check_ref()?;
         Ok(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GmmParams;
+    use linfa::ParamGuard;
+
+    #[test]
+    fn rejects_non_finite_tolerance_and_reg_covar() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(GmmParams::new(2).tolerance(bad).check().is_err());
+            assert!(GmmParams::new(2).reg_covariance(bad).check().is_err());
+        }
     }
 }

@@ -126,7 +126,7 @@ impl<F: Float, R: Rng, D: Distance<F>> ParamGuard for KMeansParams<F, R, D> {
             Err(KMeansParamsError::NClusters)
         } else if self.0.n_runs == 0 {
             Err(KMeansParamsError::NRuns)
-        } else if self.0.tolerance <= F::zero() {
+        } else if !self.0.tolerance.is_finite() || self.0.tolerance <= F::zero() {
             Err(KMeansParamsError::Tolerance)
         } else if self.0.max_n_iterations == 0 {
             Err(KMeansParamsError::MaxIterations)
@@ -229,5 +229,13 @@ mod tests {
     fn n_runs_cannot_be_zero() {
         let res = KMeans::params(1).tolerance(1.).n_runs(0).check();
         assert!(matches!(res, Err(KMeansParamsError::NRuns)))
+    }
+
+    #[test]
+    fn tolerance_rejects_non_finite() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let res = KMeans::params(1).tolerance(bad).check();
+            assert!(matches!(res, Err(KMeansParamsError::Tolerance)));
+        }
     }
 }

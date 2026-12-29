@@ -67,7 +67,7 @@ impl<F: Float, D: Distance<F>, N: NearestNeighbour> ParamGuard for DbscanParams<
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
         if self.0.min_points <= 1 {
             Err(DbscanParamsError::MinPoints)
-        } else if self.0.tolerance <= F::zero() {
+        } else if !self.0.tolerance.is_finite() || self.0.tolerance <= F::zero() {
             Err(DbscanParamsError::Tolerance)
         } else {
             Ok(&self.0)
@@ -132,5 +132,15 @@ mod tests {
             .tolerance(3.3)
             .check();
         assert!(matches!(res, Err(DbscanParamsError::MinPoints)));
+    }
+
+    #[test]
+    fn tolerance_rejects_non_finite() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let res = DbscanParams::new(2, L2Dist, CommonNearestNeighbour::KdTree)
+                .tolerance(bad)
+                .check();
+            assert!(matches!(res, Err(DbscanParamsError::Tolerance)));
+        }
     }
 }

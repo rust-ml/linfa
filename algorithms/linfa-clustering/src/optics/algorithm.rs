@@ -270,7 +270,8 @@ impl<F: Float, D: Distance<F>, N: NearestNeighbour> OpticsValidParams<F, D, N> {
     ) -> Vec<Sample<F>> {
         // Unwrap here is fine because we don't expect any dimension mismatch when calling
         // within_range with points from the observations
-        nn.within_range(candidate, self.tolerance())
+        let mut neighbors: Vec<Sample<F>> = nn
+            .within_range(candidate, self.tolerance())
             .unwrap()
             .into_iter()
             .map(|(pt, index)| Sample {
@@ -278,7 +279,14 @@ impl<F: Float, D: Distance<F>, N: NearestNeighbour> OpticsValidParams<F, D, N> {
                 reachability_distance: Some(self.dist_fn().distance(pt, candidate)),
                 core_distance: None,
             })
-            .collect()
+            .collect();
+        neighbors.sort_unstable_by(|a, b| {
+            a.reachability_distance
+                .partial_cmp(&b.reachability_distance)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        neighbors
     }
 
     /// Set the core distance given the minimum points in a cluster and the points neighbors
@@ -573,5 +581,30 @@ mod tests {
         );
 
         assert_eq!(seeds, vec![4, 3]);
+    }
+
+    #[test]
+    fn optics_linear_search_matches_kdtree() {
+        let data = ndarray::array![[100.0_f64], [0.0], [1.0], [2.0], [10.0], [11.0]];
+        let kdtree = Optics::params_with(3, L2Dist, CommonNearestNeighbour::KdTree)
+            .tolerance(1000.0)
+            .transform(data.view())
+            .unwrap();
+        let balltree = Optics::params_with(3, L2Dist, CommonNearestNeighbour::BallTree)
+            .tolerance(1000.0)
+            .transform(data.view())
+            .unwrap();
+        let linear = Optics::params_with(3, L2Dist, CommonNearestNeighbour::LinearSearch)
+            .tolerance(1000.0)
+            .transform(data.view())
+            .unwrap();
+
+        let extract = |res: OpticsAnalysis<f64>| {
+            res.iter()
+                .map(|s| (s.index(), *s.core_distance(), *s.reachability_distance()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(extract(linear), extract(kdtree.clone()));
+        assert_eq!(extract(balltree), extract(kdtree));
     }
 }
