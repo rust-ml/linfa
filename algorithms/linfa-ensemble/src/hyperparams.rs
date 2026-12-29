@@ -75,17 +75,23 @@ impl<P, R> ParamGuard for EnsembleLearnerParams<P, R> {
     type Error = Error;
 
     fn check_ref(&self) -> Result<&Self::Checked> {
-        if self.0.bootstrap_proportion > 1.0 || self.0.bootstrap_proportion <= 0.0 {
+        if !self.0.bootstrap_proportion.is_finite()
+            || self.0.bootstrap_proportion > 1.0
+            || self.0.bootstrap_proportion <= 0.0
+        {
             Err(Error::Parameters(format!(
                 "Bootstrap proportion should be greater than zero and less than or equal to one, but was {}",
                 self.0.bootstrap_proportion
             )))
         } else if self.0.ensemble_size < 1 {
             Err(Error::Parameters(format!(
-                "Ensemble size should be less than one, but was {}",
+                "Ensemble size should be at least one, but was {}",
                 self.0.ensemble_size
             )))
-        } else if self.0.feature_proportion > 1.0 || self.0.feature_proportion <= 0.0 {
+        } else if !self.0.feature_proportion.is_finite()
+            || self.0.feature_proportion > 1.0
+            || self.0.feature_proportion <= 0.0
+        {
             Err(Error::Parameters(format!(
                 "Feature proportion should be greater than zero and less than or equal to one, but was {}",
                 self.0.feature_proportion

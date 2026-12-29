@@ -156,6 +156,17 @@ where
         &self,
         dataset: &DatasetBase<Array2<D>, T>,
     ) -> core::result::Result<Self::Object, Error> {
+        if dataset.records.nrows() == 0 {
+            return Err(Error::Parameters(
+                "Cannot fit EnsembleLearner on empty dataset".to_string(),
+            ));
+        }
+        if dataset.records.ncols() == 0 {
+            return Err(Error::Parameters(
+                "Cannot fit EnsembleLearner on dataset with zero features".to_string(),
+            ));
+        }
+
         let mut models = Vec::with_capacity(self.ensemble_size);
         let mut model_features = Vec::with_capacity(self.ensemble_size);
         let mut rng = self.rng.clone();
@@ -168,7 +179,7 @@ where
 
         let iter = dataset.bootstrap_with_indices((dataset_size, n_sub), &mut rng);
         for (train, _, feature_selected) in iter {
-            let model = self.model_params.fit(&train).unwrap();
+            let model = self.model_params.fit(&train)?;
             models.push(model);
             model_features.push(feature_selected);
 

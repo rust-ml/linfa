@@ -424,4 +424,67 @@ mod tests {
         assert_eq!(model.weights(), loaded.weights());
         assert_eq!(model.classes, loaded.classes);
     }
+
+    #[test]
+    fn test_ensemble_rejects_nan_and_invalid_proportions() {
+        use linfa::ParamGuard;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.5, 1.5] {
+            let bp = EnsembleLearnerParams::new(DecisionTree::<f64, usize>::params())
+                .bootstrap_proportion(bad);
+            assert!(
+                bp.check_ref().is_err(),
+                "expected bootstrap_proportion({}) to fail",
+                bad
+            );
+            let fp = EnsembleLearnerParams::new(DecisionTree::<f64, usize>::params())
+                .feature_proportion(bad);
+            assert!(
+                fp.check_ref().is_err(),
+                "expected feature_proportion({}) to fail",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_ensemble_empty_dataset_returns_err() {
+        use linfa::DatasetBase;
+        use ndarray::{Array1, Array2};
+
+        let empty_rows = DatasetBase::new(Array2::<f64>::zeros((0, 2)), Array1::<usize>::zeros(0));
+        assert!(EnsembleLearnerParams::new(DecisionTree::params())
+            .fit(&empty_rows)
+            .is_err());
+
+        let empty_cols =
+            DatasetBase::new(Array2::<f64>::zeros((4, 0)), ndarray::array![0, 1, 0, 1]);
+        assert!(EnsembleLearnerParams::new(DecisionTree::params())
+            .fit(&empty_cols)
+            .is_err());
+    }
+
+    #[test]
+    fn test_ensemble_propagates_base_learner_error() {
+        use linfa::error::Error;
+        use linfa::DatasetBase;
+        use ndarray::{array, Array1, Array2};
+
+        #[derive(Clone)]
+        struct FailingParams;
+        struct FailingModel;
+
+        impl Fit<Array2<f64>, Array1<usize>, Error> for FailingParams {
+            type Object = FailingModel;
+            fn fit(
+                &self,
+                _ds: &DatasetBase<Array2<f64>, Array1<usize>>,
+            ) -> Result<Self::Object, Error> {
+                Err(Error::Parameters("base learner failed".to_string()))
+            }
+        }
+
+        let ds = DatasetBase::new(array![[1.0, 2.0], [3.0, 4.0]], array![0, 1]);
+        let res = EnsembleLearnerParams::new(FailingParams).fit(&ds);
+        assert!(matches!(res, Err(Error::Parameters(_))));
+    }
 }
