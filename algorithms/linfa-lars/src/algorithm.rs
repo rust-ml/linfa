@@ -116,7 +116,6 @@ fn lars_path<F: Float>(
     let equality_tolerance = F::epsilon();
 
     let mut active: Vec<usize> = vec![];
-    let mut drop = false;
 
     if verbose {
         println!("Step\t\tAdded\t\tDropped\t\tActive set size\t\tC");
@@ -155,90 +154,85 @@ fn lars_path<F: Float>(
             break;
         }
 
-        if n_iter >= max_iter || n_active >= n_features {
+        if n_iter >= max_iter || n_active >= n_features || cov.is_empty() {
             break;
         }
 
-        if !drop {
-            sign_active[n_active] = if c_ > F::zero() {
-                F::one()
-            } else if c_ < F::zero() {
-                -F::one()
-            } else {
-                F::zero()
-            };
+        sign_active[n_active] = if c_ > F::zero() {
+            F::one()
+        } else if c_ < F::zero() {
+            -F::one()
+        } else {
+            F::zero()
+        };
 
-            let m = n_active;
-            let n = c_idx + n_active;
+        let m = n_active;
+        let n = c_idx + n_active;
+        let k = cov.len();
 
-            cov.swap(c_idx, 0);
-            indices.swap(m, n);
+        cov.swap(c_idx, 0);
+        indices.swap(m, n);
 
-            let cov_not_shortened = cov.clone();
-            cov.remove_index(Axis(0), 0);
+        let cov_not_shortened = cov.clone();
+        cov.remove_index(Axis(0), 0);
 
-            if m != n {
-                let n_cols = gram.ncols();
-                let (mut row_m, mut row_n) = gram.multi_slice_mut((s![m, ..], s![n, ..]));
-                for j in 0..n_cols {
-                    swap(&mut row_m[j], &mut row_n[j]);
-                }
-                let n_rows = gram.nrows();
-                let (mut col_m, mut col_n) = gram.multi_slice_mut((s![.., m], s![.., n]));
-                for j in 0..n_rows {
-                    swap(&mut col_m[j], &mut col_n[j]);
-                }
-            }
+        if m != n {
+            swap_gram_row_col(&mut gram, m, n);
+        }
 
-            let c_diff = gram[[n_active, n_active]];
+        let c_diff = gram[[n_active, n_active]];
 
-            l.slice_mut(s![n_active, 0..n_active])
-                .assign(&gram.slice(s![n_active, 0..n_active]));
+        l.slice_mut(s![n_active, 0..n_active])
+            .assign(&gram.slice(s![n_active, 0..n_active]));
 
-            if n_active != 0 {
-                let l_sub = l.slice(s![..n_active, ..n_active]).to_owned().with_lapack();
-                let mut b = l
-                    .slice(s![n_active, ..n_active])
-                    .insert_axis(Axis(1))
-                    .to_owned()
-                    .with_lapack();
+        if n_active != 0 {
+            let l_sub = l.slice(s![..n_active, ..n_active]).to_owned().with_lapack();
+            let mut b = l
+                .slice(s![n_active, ..n_active])
+                .insert_axis(Axis(1))
+                .to_owned()
+                .with_lapack();
 
-                #[cfg(not(feature = "blas"))]
-                l_sub.solve_triangular_inplace(&mut b, UPLO::Lower).unwrap();
+            #[cfg(not(feature = "blas"))]
+            l_sub.solve_triangular_inplace(&mut b, UPLO::Lower).unwrap();
 
-                #[cfg(feature = "blas")]
-                l_sub
-                    .solve_triangular_inplace(UPLO::Lower, Diag::NonUnit, &mut b)
-                    .unwrap();
+            #[cfg(feature = "blas")]
+            l_sub
+                .solve_triangular_inplace(UPLO::Lower, Diag::NonUnit, &mut b)
+                .unwrap();
 
-                l.slice_mut(s![n_active, ..n_active])
-                    .assign(&(b.without_lapack().remove_axis(Axis(1))));
-            }
+            l.slice_mut(s![n_active, ..n_active])
+                .assign(&(b.without_lapack().remove_axis(Axis(1))));
+        }
 
-            let row_slice = l.slice(s![n_active, 0..n_active]);
-            let v = F::from(row_slice.dot(&row_slice)).unwrap();
+        let row_slice = l.slice(s![n_active, 0..n_active]);
+        let v = F::from(row_slice.dot(&row_slice)).unwrap();
 
-            let diag = (c_diff - v).abs().sqrt().max(eps);
-            l[[n_active, n_active]] = diag;
+        let diag = (c_diff - v).abs().sqrt().max(eps);
+        l[[n_active, n_active]] = diag;
 
-            if diag < F::cast(1e-7) {
-                cov.assign(&cov_not_shortened);
-                cov[0] = F::zero();
-                cov.swap(0, c_idx);
-                continue;
-            }
-            active.push(indices[n_active].to_usize().unwrap());
-            n_active += 1;
+        if diag < F::cast(1e-7) {
+            // Park the collinear candidate past the active candidate slice so it is
+            // excluded from future steps without desynchronizing `cov`, `indices`, and `gram`.
+            let last = n_active + k - 1;
+            let mut restored = cov_not_shortened;
+            restored.swap(0, k - 1);
+            cov = restored.slice(s![..k - 1]).to_owned();
+            indices.swap(m, last);
+            swap_gram_row_col(&mut gram, m, last);
+            continue;
+        }
+        active.push(indices[n_active].to_usize().unwrap());
+        n_active += 1;
 
-            if verbose {
-                println!(
-                    "{}\t\t{}\t\t{}\t\t\t\t{}",
-                    n_iter,
-                    active[active.len() - 1],
-                    n_active,
-                    c
-                );
-            }
+        if verbose {
+            println!(
+                "{}\t\t{}\t\t{}\t\t\t\t{}",
+                n_iter,
+                active[active.len() - 1],
+                n_active,
+                c
+            );
         }
 
         let mut a = l.slice(s![..n_active, ..n_active]).to_owned();
@@ -279,7 +273,7 @@ fn lars_path<F: Float>(
         }
 
         let corr_eq_dir = gram
-            .slice(s![..n_active, n_active..])
+            .slice(s![..n_active, n_active..n_active + cov.len()])
             .t()
             .dot(&least_squares);
 
@@ -313,32 +307,6 @@ fn lars_path<F: Float>(
 
         let gamma_ = g2.min(g1).min(c / aa);
 
-        drop = false;
-
-        let z = &coef.select(Axis(0), &active) * -F::one() / (&least_squares + tiny_32);
-        let z_pos_t = z.iter().cloned().filter(|&x| x > F::zero()).reduce(F::min);
-
-        let z_pos = match z_pos_t {
-            Some(n) => n,
-            None => F::infinity(),
-        };
-
-        if z_pos < gamma_ {
-            let mut idx: Vec<usize> = z
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &value)| if value == z_pos { Some(i) } else { None })
-                .collect();
-
-            idx.reverse();
-
-            for &i in &idx {
-                sign_active[i] = -sign_active[i];
-            }
-
-            drop = true;
-        }
-
         n_iter += 1;
 
         if n_iter >= coefs.nrows() {
@@ -371,6 +339,22 @@ fn lars_path<F: Float>(
     let coefs_trimmed = coefs.slice(s![..n_iter + 1, ..]).to_owned();
     let coefs_t = coefs_trimmed.t().to_owned();
     (alphas_trimmed, active, coefs_t, n_iter)
+}
+
+fn swap_gram_row_col<F: Float>(gram: &mut Array2<F>, m: usize, n: usize) {
+    if m == n {
+        return;
+    }
+    let n_cols = gram.ncols();
+    let (mut row_m, mut row_n) = gram.multi_slice_mut((s![m, ..], s![n, ..]));
+    for j in 0..n_cols {
+        swap(&mut row_m[j], &mut row_n[j]);
+    }
+    let n_rows = gram.nrows();
+    let (mut col_m, mut col_n) = gram.multi_slice_mut((s![.., m], s![.., n]));
+    for j in 0..n_rows {
+        swap(&mut col_m[j], &mut col_n[j]);
+    }
 }
 
 /// Solves a linear system `A * x = b` using a Cholesky factorization.
@@ -534,25 +518,27 @@ mod tests {
         let model = Lars::params()
             .fit_intercept(false)
             .verbose(false)
-            .fit(&Dataset::new(x, y))
+            .fit(&Dataset::new(x.clone(), y.clone()))
             .unwrap();
 
         assert_abs_diff_eq!(
             model.hyperplane(),
             &array![
-                -2956.37127509,
-                -27631.50761139,
-                40411.01462424,
-                25327.03442023,
-                -830564.37531279,
-                692446.96439378,
-                336945.69344161,
-                59728.58703503,
-                224688.9698237,
-                13827.30774872
+                -2014.67865167,
+                -973.22578698,
+                -127.28942386,
+                2027.39386083,
+                -38994.99361676,
+                34169.49771238,
+                14113.5496769,
+                -378.03873383,
+                12503.10355014,
+                2077.37014114
             ],
             epsilon = 0.01
         );
+        let final_cov = x.t().dot(&(&y - &x.dot(model.hyperplane())));
+        assert_abs_diff_eq!(final_cov, Array1::zeros(10), epsilon = 1e-8);
     }
 
     #[test]
@@ -614,5 +600,91 @@ mod tests {
         // non-zero coefs
         assert!(model.hyperplane().iter().filter(|&&x| x != 0.0).count() == 6);
         assert!(model.alphas().len() == 7)
+    }
+
+    #[test]
+    fn test_zero_crossing_path() {
+        // Full-rank 5x4 matrix where an active coefficient crosses zero during the LAR path
+        let mut seed: u64 = 1;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / ((1u64 << 31) as f64) * 2.0 - 1.0
+        };
+        // Advance past trial 0 to trial 1
+        for _ in 0..25 {
+            next();
+        }
+        let x = Array2::from_shape_vec((5, 4), (0..20).map(|_| next()).collect()).unwrap();
+        let y = Array1::from_vec((0..5).map(|_| next()).collect());
+        let dataset = Dataset::new(x.clone(), y.clone());
+
+        let model = Lars::params().fit_intercept(false).fit(&dataset).unwrap();
+        let alphas = model.alphas();
+        for w in alphas.windows(2) {
+            assert!(
+                w[1] <= w[0] + 1e-12,
+                "alphas must be non-increasing: {:?}",
+                alphas
+            );
+        }
+
+        let cp = model.coef_path();
+        for step in 0..cp.ncols() {
+            let coef = cp.column(step);
+            let cov = x.t().dot(&(&y - &x.dot(&coef)));
+            let max_cov = cov.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            for &j in model.active().iter().take(step) {
+                assert_abs_diff_eq!(cov[j].abs(), max_cov, epsilon = 1e-10);
+            }
+        }
+
+        let final_cov = x.t().dot(&(&y - &x.dot(model.hyperplane())));
+        assert_abs_diff_eq!(final_cov, Array1::zeros(4), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_collinear_features_no_panic() {
+        let x = array![[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let y = array![2.0, 1.0];
+        let model = Lars::params()
+            .fit_intercept(false)
+            .fit(&Dataset::new(x.clone(), y.clone()))
+            .unwrap();
+        assert_abs_diff_eq!(x.dot(model.hyperplane()), y, epsilon = 1e-10);
+        assert_eq!(model.active().len(), 2);
+
+        // Linearly dependent column (col 2 = col 0 + col 1) with an independent col 3
+        let x2 = array![
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        let y2 = array![1.0, 2.0, 3.0, 8.0];
+        let model2 = Lars::params()
+            .fit_intercept(false)
+            .fit(&Dataset::new(x2.clone(), y2.clone()))
+            .unwrap();
+        assert_abs_diff_eq!(x2.dot(model2.hyperplane()), y2, epsilon = 1e-10);
+        assert_eq!(model2.active().len(), 3);
+    }
+
+    #[test]
+    fn test_invalid_eps() {
+        use linfa::ParamGuard;
+        assert!(matches!(
+            Lars::<f64>::params().eps(-1.0).check(),
+            Err(LarsError::InvalidEpsilon)
+        ));
+        assert!(matches!(
+            Lars::<f64>::params().eps(f64::NAN).check(),
+            Err(LarsError::InvalidEpsilon)
+        ));
+        assert!(matches!(
+            Lars::<f64>::params().eps(f64::INFINITY).check(),
+            Err(LarsError::InvalidEpsilon)
+        ));
     }
 }

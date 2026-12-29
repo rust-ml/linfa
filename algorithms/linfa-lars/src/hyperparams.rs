@@ -107,7 +107,7 @@ impl<F: Float> ParamGuard for LarsParams<F> {
 
     /// Validate the hyper parameters
     fn check_ref(&self) -> Result<&Self::Checked, Self::Error> {
-        if self.0.eps.is_negative() {
+        if !self.0.eps.is_finite() || self.0.eps.is_negative() {
             Err(LarsError::InvalidEpsilon)
         } else {
             Ok(&self.0)
