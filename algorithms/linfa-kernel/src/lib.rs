@@ -518,35 +518,271 @@ fn dense_from_fn<F: Float, D: Data<Elem = F>>(
     similarity
 }
 
-/// Dense Gaussian kernel matrix, built row by row with the distances vectorised across points.
+/// Number of columns packed contiguously per feature panel in [`dense_gaussian`].
 ///
-/// Bit-identical to calling [`KernelMethod::distance`] for every pair.
-fn dense_gaussian<F: Float, D: Data<Elem = F>>(dataset: &ArrayBase<D, Ix2>, eps: F) -> Array2<F> {
-    let n_observations = dataset.len_of(Axis(0));
-    // The dataset feature by feature: row `k` holds feature `k` of every point, contiguously.
-    let features = dataset.t().as_standard_layout().into_owned();
-    let mut similarity = Array2::<F>::zeros((n_observations, n_observations));
+/// Eight elements form one cache line of `f64` (two AVX2 `f64x4` vectors) or one AVX2 `f32x8`
+/// vector, allowing two query rows to accumulate into registers across all features `k = 0..d`
+/// without reloading or storing intermediate sums.
+const GAUSSIAN_PANEL_COLS: usize = 8;
 
-    for (i, mut row) in similarity.rows_mut().into_iter().enumerate() {
-        // The rows of a new standard-layout matrix are contiguous.
-        let row = row.as_slice_mut().unwrap();
+/// Block side length for upper-to-lower symmetry mirroring.
+///
+/// A `16 x 16` stack tile (`<= 2 KiB` for `f64`) keeps reads and writes contiguous and avoids
+/// stride-`n` TLB misses on large matrices.
+const MIRROR_TILE: usize = 16;
 
-        // Row `i` of the squared distances, one feature at a time across all points, which
-        // vectorises across points. Each distance is still summed feature by feature in order,
-        // as `gaussian_exponent` does, so the result is the same.
-        for (feature, &x_i) in features.rows().into_iter().zip(dataset.row(i)) {
-            let feature = feature.as_slice().unwrap();
-            for (sum, &x_j) in row.iter_mut().zip(feature) {
-                let diff = x_j - x_i;
-                *sum += diff * diff;
+/// Pack row-major `x` (`n x d`) into contiguous panels of [`GAUSSIAN_PANEL_COLS`] points:
+/// panel `p` stores `panel[k * 8 + c] = x[(p * 8 + c) * d + k]` for `k in 0..d`.
+fn pack_gaussian_panels<F: Float>(x: &[F], n: usize, d: usize) -> Vec<F> {
+    let n_panels = n.div_ceil(GAUSSIAN_PANEL_COLS);
+    let panel_stride = d * GAUSSIAN_PANEL_COLS;
+    let mut packed = vec![F::zero(); n_panels * panel_stride];
+    for p in 0..n_panels {
+        let j0 = p * GAUSSIAN_PANEL_COLS;
+        let len = (n - j0).min(GAUSSIAN_PANEL_COLS);
+        let panel = &mut packed[p * panel_stride..(p + 1) * panel_stride];
+        for c in 0..len {
+            let row = &x[(j0 + c) * d..(j0 + c + 1) * d];
+            for (k, &v) in row.iter().enumerate() {
+                panel[k * GAUSSIAN_PANEL_COLS + c] = v;
             }
         }
+    }
+    packed
+}
 
-        for v in row.iter_mut() {
+/// Accumulate squared Euclidean distances for two query rows against an 8-point panel,
+/// summing strictly in feature order `k = 0..d` so every lane is bit-identical to
+/// [`gaussian_exponent`].
+#[inline(always)]
+fn sqdist_panel_2x8<F: Float>(
+    x0: &[F],
+    x1: &[F],
+    panel: &[F],
+) -> ([F; GAUSSIAN_PANEL_COLS], [F; GAUSSIAN_PANEL_COLS]) {
+    let mut a0 = [F::zero(); GAUSSIAN_PANEL_COLS];
+    let mut a1 = [F::zero(); GAUSSIAN_PANEL_COLS];
+    let (p_chunks, _) = panel.as_chunks::<GAUSSIAN_PANEL_COLS>();
+    for ((&xi0, &xi1), p) in x0.iter().zip(x1).zip(p_chunks) {
+        for c in 0..GAUSSIAN_PANEL_COLS {
+            let xj = p[c];
+            let d0 = xj - xi0;
+            a0[c] += d0 * d0;
+            let d1 = xj - xi1;
+            a1[c] += d1 * d1;
+        }
+    }
+    (a0, a1)
+}
+
+/// Single-row tail counterpart of [`sqdist_panel_2x8`] when `n` is odd.
+#[inline(always)]
+fn sqdist_panel_1x8<F: Float>(x0: &[F], panel: &[F]) -> [F; GAUSSIAN_PANEL_COLS] {
+    let mut a0 = [F::zero(); GAUSSIAN_PANEL_COLS];
+    let (p_chunks, _) = panel.as_chunks::<GAUSSIAN_PANEL_COLS>();
+    for (&xi0, p) in x0.iter().zip(p_chunks) {
+        for c in 0..GAUSSIAN_PANEL_COLS {
+            let d0 = p[c] - xi0;
+            a0[c] += d0 * d0;
+        }
+    }
+    a0
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sqdist_upper_pair<F: Float>(
+    x0: &[F],
+    x1: &[F],
+    packed: &[F],
+    n: usize,
+    d: usize,
+    i: usize,
+    row0: &mut [F],
+    row1: &mut [F],
+) {
+    let n_panels = n.div_ceil(GAUSSIAN_PANEL_COLS);
+    let panel_stride = d * GAUSSIAN_PANEL_COLS;
+    for p in (i / GAUSSIAN_PANEL_COLS)..n_panels {
+        let j0 = p * GAUSSIAN_PANEL_COLS;
+        let len = (n - j0).min(GAUSSIAN_PANEL_COLS);
+        let panel = &packed[p * panel_stride..(p + 1) * panel_stride];
+        let (a0, a1) = sqdist_panel_2x8(x0, x1, panel);
+        let c0 = i.saturating_sub(j0);
+        row0[j0 + c0..j0 + len].copy_from_slice(&a0[c0..len]);
+        let c1 = (i + 1).saturating_sub(j0);
+        row1[j0 + c1..j0 + len].copy_from_slice(&a1[c1..len]);
+    }
+}
+
+#[inline(always)]
+fn sqdist_upper_single<F: Float>(
+    x0: &[F],
+    packed: &[F],
+    n: usize,
+    d: usize,
+    i: usize,
+    row0: &mut [F],
+) {
+    let n_panels = n.div_ceil(GAUSSIAN_PANEL_COLS);
+    let panel_stride = d * GAUSSIAN_PANEL_COLS;
+    for p in (i / GAUSSIAN_PANEL_COLS)..n_panels {
+        let j0 = p * GAUSSIAN_PANEL_COLS;
+        let len = (n - j0).min(GAUSSIAN_PANEL_COLS);
+        let panel = &packed[p * panel_stride..(p + 1) * panel_stride];
+        let a0 = sqdist_panel_1x8(x0, panel);
+        let c0 = i.saturating_sub(j0);
+        row0[j0 + c0..j0 + len].copy_from_slice(&a0[c0..len]);
+    }
+}
+
+// Note: enables only `avx2` (never `fma`) so LLVM emits unfused IEEE-754 `vsub`/`vmul`/`vadd`
+// that remain bit-identical to the scalar path and `KernelMethod::distance`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sqdist_upper_pair_avx2<F: Float>(
+    x0: &[F],
+    x1: &[F],
+    packed: &[F],
+    n: usize,
+    d: usize,
+    i: usize,
+    row0: &mut [F],
+    row1: &mut [F],
+) {
+    sqdist_upper_pair(x0, x1, packed, n, d, i, row0, row1);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn sqdist_upper_single_avx2<F: Float>(
+    x0: &[F],
+    packed: &[F],
+    n: usize,
+    d: usize,
+    i: usize,
+    row0: &mut [F],
+) {
+    sqdist_upper_single(x0, packed, n, d, i, row0);
+}
+
+/// Mirror the strict upper triangle of a row-major `n x n` matrix into the lower triangle
+/// using [`MIRROR_TILE`] x [`MIRROR_TILE`] blocks so off-diagonal writes stay unit-stride.
+fn mirror_upper_to_lower<F: Float>(mat: &mut [F], n: usize) {
+    let mut tile = [[F::zero(); MIRROR_TILE]; MIRROR_TILE];
+    let mut bi = 0;
+    while bi < n {
+        let bh = (n - bi).min(MIRROR_TILE);
+        for r in 0..bh {
+            let row_i = (bi + r) * n;
+            for c in (r + 1)..bh {
+                mat[(bi + c) * n + (bi + r)] = mat[row_i + (bi + c)];
+            }
+        }
+        let mut bj = bi + MIRROR_TILE;
+        while bj < n {
+            let bw = (n - bj).min(MIRROR_TILE);
+            for r in 0..bh {
+                let src = &mat[(bi + r) * n + bj..(bi + r) * n + bj + bw];
+                for c in 0..bw {
+                    tile[c][r] = src[c];
+                }
+            }
+            for c in 0..bw {
+                let dst = &mut mat[(bj + c) * n + bi..(bj + c) * n + bi + bh];
+                dst.copy_from_slice(&tile[c][..bh]);
+            }
+            bj += MIRROR_TILE;
+        }
+        bi += MIRROR_TILE;
+    }
+}
+
+/// Dense Gaussian kernel matrix using upper-triangle symmetry and panel-packed register blocking.
+///
+/// Bit-identical to calling [`KernelMethod::distance`] for every pair: in IEEE-754 arithmetic
+/// `(x_j - x_i) * (x_j - x_i)` is symmetric in `(x_i, x_j)`, and every pair accumulates features
+/// in order `k = 0..d` before applying `(-sum / eps).exp()`.
+fn dense_gaussian<F: Float, D: Data<Elem = F>>(dataset: &ArrayBase<D, Ix2>, eps: F) -> Array2<F> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let use_avx2 = false;
+
+    dense_gaussian_impl(dataset, eps, use_avx2)
+}
+
+fn dense_gaussian_impl<F: Float, D: Data<Elem = F>>(
+    dataset: &ArrayBase<D, Ix2>,
+    eps: F,
+    use_avx2: bool,
+) -> Array2<F> {
+    let n = dataset.len_of(Axis(0));
+    let d = dataset.len_of(Axis(1));
+    let mut similarity = Array2::<F>::zeros((n, n));
+    if n == 0 {
+        return similarity;
+    }
+
+    let contig = dataset.as_standard_layout();
+    let x = contig.as_slice().unwrap();
+    let packed = pack_gaussian_panels(x, n, d);
+    let out = similarity.as_slice_mut().unwrap();
+
+    // Keep `exp()` outside the AVX2-dispatched distance loop so `vzeroupper` runs once per
+    // row pair rather than once per element.
+    let mut i = 0;
+    while i + 2 <= n {
+        let x0 = &x[i * d..(i + 1) * d];
+        let x1 = &x[(i + 1) * d..(i + 2) * d];
+        let (row0, row1) = out[i * n..(i + 2) * n].split_at_mut(n);
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx2 {
+            // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")` succeeded.
+            unsafe { sqdist_upper_pair_avx2(x0, x1, &packed, n, d, i, row0, row1) };
+        } else {
+            sqdist_upper_pair(x0, x1, &packed, n, d, i, row0, row1);
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            let _ = use_avx2;
+            sqdist_upper_pair(x0, x1, &packed, n, d, i, row0, row1);
+        }
+
+        for v in &mut row0[i..] {
+            *v = (-*v / eps).exp();
+        }
+        for v in &mut row1[i + 1..] {
+            *v = (-*v / eps).exp();
+        }
+        i += 2;
+    }
+
+    if i < n {
+        let x0 = &x[i * d..(i + 1) * d];
+        let row0 = &mut out[i * n..(i + 1) * n];
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx2 {
+            // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")` succeeded.
+            unsafe { sqdist_upper_single_avx2(x0, &packed, n, d, i, row0) };
+        } else {
+            sqdist_upper_single(x0, &packed, n, d, i, row0);
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            let _ = use_avx2;
+            sqdist_upper_single(x0, &packed, n, d, i, row0);
+        }
+
+        for v in &mut row0[i..] {
             *v = (-*v / eps).exp();
         }
     }
 
+    mirror_upper_to_lower(out, n);
     similarity
 }
 
@@ -703,6 +939,98 @@ mod tests {
 
         check::<f32>();
         check::<f64>();
+    }
+
+    #[test]
+    fn dense_gaussian_edge_shapes_and_fallback_parity() {
+        fn check_bits<F: Float>(x: ArrayView2<F>, eps: F, use_avx2: bool, bits: impl Fn(F) -> u64) {
+            let method = KernelMethod::Gaussian(eps);
+            let k = dense_gaussian_impl(&x, eps, use_avx2);
+            assert_eq!(k.dim(), (x.nrows(), x.nrows()));
+            for i in 0..x.nrows() {
+                for j in 0..x.nrows() {
+                    let expected = method.distance(x.row(i), x.row(j));
+                    if expected.is_nan() {
+                        assert!(k[(i, j)].is_nan(), "expected NaN at ({}, {})", i, j);
+                    } else {
+                        assert_eq!(
+                            bits(k[(i, j)]),
+                            bits(expected),
+                            "bit mismatch at ({}, {}) (avx2={})",
+                            i,
+                            j,
+                            use_avx2
+                        );
+                    }
+                }
+            }
+        }
+
+        // Cover empty, singleton, odd/even panel boundaries (7, 8, 9), mirror tile boundaries
+        // (15, 16, 17, 33), zero features, and non-contiguous (transposed) views.
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        for &n in &[0usize, 1, 2, 7, 8, 9, 15, 16, 17, 33] {
+            for &d in &[0usize, 1, 2, 7] {
+                let x64 = Array2::from_shape_simple_fn((n, d), || {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+                });
+                let eps64 = if d == 0 { 1.0 } else { d as f64 / 3.0 };
+                check_bits(x64.view(), eps64, false, f64::to_bits);
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    check_bits(x64.view(), eps64, true, f64::to_bits);
+                }
+
+                let x32 = x64.mapv(|v| v as f32);
+                let eps32 = eps64 as f32;
+                check_bits(x32.view(), eps32, false, |v| v.to_bits() as u64);
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    check_bits(x32.view(), eps32, true, |v| v.to_bits() as u64);
+                }
+            }
+        }
+
+        // Non-contiguous (column-major) view
+        let col_major = Array2::from_shape_fn((9, 19), |(r, c)| (r * 13 + c * 7) as f64 * 0.05);
+        check_bits(col_major.t(), 2.5, false, f64::to_bits);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            check_bits(col_major.t(), 2.5, true, f64::to_bits);
+        }
+
+        // Special IEEE-754 values: signed zeros, infinities, NaN, and eps = 0.0
+        let special = Array2::from_shape_vec(
+            (5, 3),
+            vec![
+                0.0,
+                -0.0,
+                1.0,
+                -0.0,
+                0.0,
+                -1.0,
+                f64::INFINITY,
+                0.5,
+                -0.5,
+                f64::NEG_INFINITY,
+                0.5,
+                0.5,
+                f64::NAN,
+                1.0,
+                2.0,
+            ],
+        )
+        .unwrap();
+        check_bits(special.view(), 1.0, false, f64::to_bits);
+        check_bits(special.view(), 0.0, false, f64::to_bits);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            check_bits(special.view(), 1.0, true, f64::to_bits);
+            check_bits(special.view(), 0.0, true, f64::to_bits);
+        }
     }
 
     #[test]
